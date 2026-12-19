@@ -17,6 +17,16 @@ use crate::{
 
 pub use crate::skel::tc_pppoe::types::pppoe_egress_tmpl as PppoeEgressTmpl;
 
+/// RFC 791 IPv4 minimum MTU lower bound and RFC 2516 PPPoE inner MTU ceiling.
+pub const MIN_PPPOE_INNER_MTU: u16 = 68;
+pub const MAX_PPPOE_INNER_MTU: u16 = 1492;
+
+/// Normalize a caller-provided PPPoE inner MTU into the safe `[68, 1492]` range.
+/// `0` means "unspecified" and resolves to the RFC 2516 default `1492`.
+pub(crate) fn normalize_pppoe_mtu(mtu: u16) -> u16 {
+    if mtu == 0 { MAX_PPPOE_INNER_MTU } else { mtu.clamp(MIN_PPPOE_INNER_MTU, MAX_PPPOE_INNER_MTU) }
+}
+
 /// Per-link terminal TC egress stage: the encap program lives at the
 /// end of this link's WAN egress chain with the link's session
 /// template baked into rodata, so it only touches packets that
@@ -94,7 +104,7 @@ fn attach_tc_pppoe(
 
     let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
     rodata.pppoe_tmpl = tmpl;
-    rodata.pppoe_mtu = if mtu == 0 { 1492 } else { mtu.min(1492) };
+    rodata.pppoe_mtu = normalize_pppoe_mtu(mtu);
 
     pin_and_reuse_map(
         &mut open_skel.maps.tc_pipe_exits_wan_ingress,
@@ -145,4 +155,22 @@ fn prepare_pppoe_skb_fallback() -> LdEbpfResult<(SkbPending, libbpf_rs::MapHandl
     })?;
 
     Ok((SkbPending::new(backing, skel), map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_pppoe_mtu_enforces_default_and_safe_bounds() {
+        assert_eq!(normalize_pppoe_mtu(0), 1492);
+        assert_eq!(normalize_pppoe_mtu(1), 68);
+        assert_eq!(normalize_pppoe_mtu(67), 68);
+        assert_eq!(normalize_pppoe_mtu(68), 68);
+        assert_eq!(normalize_pppoe_mtu(1280), 1280);
+        assert_eq!(normalize_pppoe_mtu(1480), 1480);
+        assert_eq!(normalize_pppoe_mtu(1492), 1492);
+        assert_eq!(normalize_pppoe_mtu(1500), 1492);
+        assert_eq!(normalize_pppoe_mtu(u16::MAX), 1492);
+    }
 }

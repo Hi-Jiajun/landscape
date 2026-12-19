@@ -352,3 +352,76 @@ fn pppoe_egress_honors_custom_rodata_pppoe_mtu() {
         .unwrap();
     assert_eq!(r.return_value as i32, TC_ACT_SHOT);
 }
+
+#[test]
+fn pppoe_egress_rejects_oversized_udp_gso_and_custom_mtu_tcp_gso() {
+    use crate::tests::TestSkb;
+    use zerocopy::IntoBytes;
+
+    const TC_ACT_SHOT: i32 = 2;
+
+    let builder = crate::skel::tc_pppoe::TcPppoeSkelBuilder::default();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open = builder.open(&mut open_object).unwrap();
+    {
+        let rodata = open.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.pppoe_tmpl = default_tmpl(SESSION_ID);
+        rodata.pppoe_mtu = 1480;
+    }
+    let skel = open.load().unwrap();
+
+    // Oversized UDP GSO (20+8+1460=1488 > 1480) must be rejected fail-closed.
+    let udp_pkt = build_ipv4_udp_l3_len(200);
+    let mut udp_ctx = TestSkb { gso_segs: 2, gso_size: 1460, ..Default::default() };
+    let mut out = vec![0u8; udp_pkt.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&udp_pkt),
+            data_out: Some(&mut out),
+            context_in: Some(udp_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_SHOT, "oversized UDP GSO must fail-closed");
+
+    // Custom eff_mtu < 1492 TCP GSO: 1500B segment (gso_size=1460 -> post-8B-shrink 1492B > 1480B)
+    // must be rejected fail-closed instead of bypassing the MTU check!
+    let tcp_pkt = build_ipv4_packet();
+    let mut tcp_ctx = TestSkb { gso_segs: 2, gso_size: 1460, ..Default::default() };
+    let mut tcp_out = vec![0u8; tcp_pkt.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&tcp_pkt),
+            data_out: Some(&mut tcp_out),
+            context_in: Some(tcp_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        r.return_value as i32, TC_ACT_SHOT,
+        "custom eff_mtu=1480 must reject TCP GSO whose post-8B-shrink segment is 1492B"
+    );
+
+    // Same check for IPv6 TCP GSO (40+20+1440-8=1492 > 1480 -> TC_ACT_SHOT).
+    let tcp6_pkt = build_ipv6_packet();
+    let mut tcp6_ctx = TestSkb { gso_segs: 2, gso_size: 1440, ..Default::default() };
+    let mut tcp6_out = vec![0u8; tcp6_pkt.len() + 8];
+    let r6 = skel
+        .progs
+        .tc_pppoe_wan_egress_v6
+        .test_run(ProgramInput {
+            data_in: Some(&tcp6_pkt),
+            data_out: Some(&mut tcp6_out),
+            context_in: Some(tcp6_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        r6.return_value as i32, TC_ACT_SHOT,
+        "custom eff_mtu=1480 must reject IPv6 TCP GSO whose post-8B-shrink segment is 1492B"
+    );
+}

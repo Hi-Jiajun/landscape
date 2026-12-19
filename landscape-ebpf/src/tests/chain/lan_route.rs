@@ -980,3 +980,279 @@ fn xdp_lan_route_fib_fallback_v6() {
             .output();
     }
 }
+
+#[test]
+fn xdp_lan_route_oversized_packet_falls_back_to_xdp_pass_without_meta_or_mac_rewrite() {
+    // Regression test for P1-3 + P2-8 (F-81, XDP IPv4 + IPv6):
+    // verifies cache miss, LAN_CACHE hit, and WAN_CACHE / WAN_PIN_CACHE hit
+    // fall back to XDP_PASS for 1493..1500B frames on a 1492B WAN without
+    // writing xdp_set_tc_redirect_meta (out.len() == pkt.len()) and without
+    // rewriting Ethernet MACs, while 1492B frames rewrite MACs and emit the
+    // 16-byte XDP_HANDOFF_TC_REDIRECT_MAGIC metadata.
+    use crate::maps::route::{
+        replace_wan_route_slots_v4_with_map, replace_wan_route_slots_v6_with_map,
+    };
+    use crate::tests::helper::map::{
+        LAN_CACHE, WAN_CACHE, create_route4_cache_inner_map, create_route6_cache_inner_map,
+        insert_ip_mac_v4, insert_ip_mac_v6, put_rt4_cache_full, put_rt6_cache_full,
+    };
+    use etherparse::PacketBuilder;
+    use landscape_common::{
+        net::MacAddr,
+        sys_service::route_service::{RouteTargetInfo, WanRouteTarget},
+    };
+    use libbpf_rs::ProgramInput;
+    use std::mem::MaybeUninit;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const XDP_PASS: u32 = 2;
+    const XDP_HANDOFF_TC_REDIRECT_MAGIC: u32 = 0x4C445443;
+    const XDP_HANDOFF_META_LEN: usize = 16;
+
+    let ns = NetNsGuard::create("xdppmtu");
+    let _enter = ns.enter();
+
+    let veth = VethPair::create("xpmtu");
+    let vlan_name = format!("{}.105", veth.host());
+    assert!(
+        Command::new("ip")
+            .args([
+                "link",
+                "add",
+                "link",
+                veth.host(),
+                "name",
+                &vlan_name,
+                "type",
+                "vlan",
+                "id",
+                "105",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("ip")
+            .args(["link", "set", "dev", &vlan_name, "mtu", "1492"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let wan_ifindex = nix::net::if_::if_nametoindex(vlan_name.as_str()).expect("vlan ifindex");
+    assert_ne!(wan_ifindex, 1, "loopback ingress ifindex 1 must differ from VLAN WAN ifindex");
+
+    let client_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let orig_dst_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+    let target_mac = MacAddr::from_str("02:22:33:44:55:66").unwrap();
+    let gw_mac = MacAddr::from_str("02:55:66:77:88:99").unwrap();
+    let gw_dev = MacAddr::from_str("02:aa:bb:cc:dd:f0").unwrap();
+
+    let v4_src = Ipv4Addr::new(192, 168, 1, 10);
+    let v4_dst = Ipv4Addr::new(203, 0, 113, 20);
+    let v4_gw = Ipv4Addr::new(100, 64, 0, 2);
+
+    let v6_src: Ipv6Addr = "fd00::10".parse().unwrap();
+    let v6_dst: Ipv6Addr = "2001:db8:2::20".parse().unwrap();
+    let v6_gw: Ipv6Addr = "2001:db8:ffff::1".parse().unwrap();
+
+    let build_v4_udp = |l3_len: usize| {
+        let payload = vec![0x5Au8; l3_len - 20 - 8];
+        let mut buf = Vec::with_capacity(14 + l3_len);
+        PacketBuilder::ethernet2(client_mac, orig_dst_mac)
+            .ipv4(v4_src.octets(), v4_dst.octets(), 64)
+            .udp(50000, 443)
+            .write(&mut buf, &payload)
+            .unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+    let build_v6_udp = |l3_len: usize| {
+        let payload = vec![0x5Au8; l3_len - 40 - 8];
+        let mut buf = Vec::with_capacity(14 + l3_len);
+        PacketBuilder::ethernet2(client_mac, orig_dst_mac)
+            .ipv6(v6_src.octets(), v6_dst.octets(), 64)
+            .udp(50000, 443)
+            .write(&mut buf, &payload)
+            .unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+
+    let run_xdp = |skel: &crate::skel::xdp_lan_route::XdpLanRouteSkel<'_>, pkt: &[u8]| {
+        let mut out = vec![0u8; pkt.len() + 64];
+        let res = skel
+            .progs
+            .xdp_lan_route
+            .test_run(ProgramInput {
+                data_in: Some(pkt),
+                data_out: Some(&mut out),
+                ..Default::default()
+            })
+            .expect("test_run xdp_lan_route");
+        (res.return_value, res.data.expect("data_out").to_vec())
+    };
+
+    let assert_fallback = |label: &str, pkt: &[u8], rv: u32, data: &[u8]| {
+        assert_eq!(rv, XDP_PASS, "{label}: oversized must return XDP_PASS");
+        assert_eq!(
+            data.len(),
+            pkt.len(),
+            "{label}: oversized fallback must NOT prepend xdp_set_tc_redirect_meta"
+        );
+        assert_eq!(
+            &data[..14],
+            &pkt[..14],
+            "{label}: oversized fallback must preserve Ethernet MACs untouched"
+        );
+    };
+    let assert_tc_handoff = |label: &str,
+                             pkt: &[u8],
+                             rv: u32,
+                             data: &[u8],
+                             expected_smac: [u8; 6]| {
+        assert_eq!(rv, XDP_PASS, "{label}: non-xdp-able 1492B target hands off to TC via XDP_PASS");
+        assert_eq!(
+            data.len(),
+            pkt.len() + XDP_HANDOFF_META_LEN,
+            "{label}: fitting packet must prepend 16-byte TC redirect handoff meta"
+        );
+        assert_eq!(
+            u32::from_ne_bytes(data[0..4].try_into().unwrap()),
+            XDP_HANDOFF_TC_REDIRECT_MAGIC,
+            "{label}: handoff meta magic must be XDP_HANDOFF_TC_REDIRECT_MAGIC"
+        );
+        let frame = &data[XDP_HANDOFF_META_LEN..];
+        assert_eq!(&frame[0..6], &gw_mac.octets(), "{label}: dst MAC rewritten to gateway");
+        assert_eq!(&frame[6..12], &expected_smac, "{label}: src MAC rewritten");
+    };
+
+    // --- Part A: Cache miss -> LAN_CACHE hit (IPv4 + IPv6) ---
+    let pin_a = crate::tests::isolated_pin_root("xdp-lan-pmtu-miss-lan");
+    let mut b_a = XdpLanRouteSkelBuilder::default();
+    b_a.object_builder_mut().pin_root_path(&pin_a).unwrap();
+    let mut obj_a = MaybeUninit::uninit();
+    let skel_a = b_a.open(&mut obj_a).unwrap().load().unwrap();
+
+    create_route4_cache_inner_map(&skel_a.maps.rt4_cache_map, LAN_CACHE);
+    create_route6_cache_inner_map(&skel_a.maps.rt6_cache_map, LAN_CACHE);
+
+    let mut info4 = RouteTargetInfo::dummy(wan_ifindex, "wan4", IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    info4.mac = Some(target_mac);
+    info4.gateway_ip = IpAddr::V4(v4_gw);
+    replace_wan_route_slots_v4_with_map(
+        &skel_a.maps.rt4_slot_map,
+        &skel_a.maps.rt4_flow_targets,
+        0,
+        &[(WanRouteTarget::link(0, info4), 1)],
+    );
+    insert_ip_mac_v4(&skel_a.maps.ip_mac_v4, v4_gw, gw_mac, gw_dev, wan_ifindex);
+
+    let mut info6 = RouteTargetInfo::dummy(wan_ifindex, "wan6", IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    info6.mac = Some(target_mac);
+    info6.gateway_ip = IpAddr::V6(v6_gw);
+    replace_wan_route_slots_v6_with_map(
+        &skel_a.maps.rt6_slot_map,
+        &skel_a.maps.rt6_flow_targets,
+        0,
+        &[(WanRouteTarget::link(0, info6), 1)],
+    );
+    insert_ip_mac_v6(&skel_a.maps.ip_mac_v6, v6_gw, gw_mac, gw_dev, wan_ifindex);
+
+    // IPv4 cache miss: 1493B & 1500B fall back; 1492B hands off to TC and populates LAN_CACHE.
+    for len in [1493usize, 1500] {
+        let p = build_v4_udp(len);
+        let (rv, data) = run_xdp(&skel_a, &p);
+        assert_fallback(&format!("v4 miss {len}B"), &p, rv, &data);
+    }
+    let p4_1492 = build_v4_udp(1492);
+    let (rv, data) = run_xdp(&skel_a, &p4_1492);
+    assert_tc_handoff("v4 miss 1492B", &p4_1492, rv, &data, target_mac.octets());
+
+    // IPv4 LAN_CACHE hit: 1500B STILL falls back; 1492B still hands off.
+    let p4_1500 = build_v4_udp(1500);
+    let (rv, data) = run_xdp(&skel_a, &p4_1500);
+    assert_fallback("v4 LAN_CACHE 1500B", &p4_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_a, &p4_1492);
+    assert_tc_handoff("v4 LAN_CACHE 1492B", &p4_1492, rv, &data, target_mac.octets());
+
+    // IPv6 cache miss -> LAN_CACHE hit.
+    for len in [1493usize, 1500] {
+        let p = build_v6_udp(len);
+        let (rv, data) = run_xdp(&skel_a, &p);
+        assert_fallback(&format!("v6 miss {len}B"), &p, rv, &data);
+    }
+    let p6_1492 = build_v6_udp(1492);
+    let (rv, data) = run_xdp(&skel_a, &p6_1492);
+    assert_tc_handoff("v6 miss 1492B", &p6_1492, rv, &data, target_mac.octets());
+
+    let p6_1500 = build_v6_udp(1500);
+    let (rv, data) = run_xdp(&skel_a, &p6_1500);
+    assert_fallback("v6 LAN_CACHE 1500B", &p6_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_a, &p6_1492);
+    assert_tc_handoff("v6 LAN_CACHE 1492B", &p6_1492, rv, &data, target_mac.octets());
+
+    // --- Part B: WAN_CACHE hit (IPv4 + IPv6) ---
+    let pin_b = crate::tests::isolated_pin_root("xdp-lan-pmtu-wancache");
+    let mut b_b = XdpLanRouteSkelBuilder::default();
+    b_b.object_builder_mut().pin_root_path(&pin_b).unwrap();
+    let mut obj_b = MaybeUninit::uninit();
+    let skel_b = b_b.open(&mut obj_b).unwrap().load().unwrap();
+
+    create_route4_cache_inner_map(&skel_b.maps.rt4_cache_map, WAN_CACHE);
+    create_route6_cache_inner_map(&skel_b.maps.rt6_cache_map, WAN_CACHE);
+    put_rt4_cache_full(
+        &skel_b.maps.rt4_cache_map,
+        WAN_CACHE,
+        v4_src,
+        v4_dst,
+        wan_ifindex,
+        true,
+        0,
+        false,
+        v4_gw,
+        [0; 6],
+    );
+    put_rt6_cache_full(
+        &skel_b.maps.rt6_cache_map,
+        WAN_CACHE,
+        v6_src,
+        v6_dst,
+        wan_ifindex,
+        true,
+        0,
+        false,
+        v6_gw,
+        [0; 6],
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel_b.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        Some(IpAddr::V4(v4_gw)),
+        24,
+        None,
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel_b.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V6("2001:db8:ffff::10".parse().unwrap()),
+        Some(IpAddr::V6(v6_gw)),
+        64,
+        None,
+    );
+    insert_ip_mac_v4(&skel_b.maps.ip_mac_v4, v4_gw, gw_mac, gw_dev, wan_ifindex);
+    insert_ip_mac_v6(&skel_b.maps.ip_mac_v6, v6_gw, gw_mac, gw_dev, wan_ifindex);
+
+    let (rv, data) = run_xdp(&skel_b, &p4_1500);
+    assert_fallback("v4 WAN_CACHE 1500B", &p4_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_b, &p4_1492);
+    assert_tc_handoff("v4 WAN_CACHE 1492B", &p4_1492, rv, &data, gw_dev.octets());
+
+    let (rv, data) = run_xdp(&skel_b, &p6_1500);
+    assert_fallback("v6 WAN_CACHE 1500B", &p6_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_b, &p6_1492);
+    assert_tc_handoff("v6 WAN_CACHE 1492B", &p6_1492, rv, &data, gw_dev.octets());
+}

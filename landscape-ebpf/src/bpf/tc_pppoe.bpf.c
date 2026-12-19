@@ -112,16 +112,31 @@ static __always_inline int tc_pppoe_encap(struct __sk_buff *skb, bool is_v6) {
     if (tc_pppoe_inner_l4_proto(skb, is_v6, &l4_proto, &l4_off) < 0) return TC_ACT_SHOT;
 
     // TCP GSO requires flags == 0 so skb_decrease_gso_size() shrinks gso_size by 8B.
+    // Verify the post-shrink per-segment L3 length still fits within eff_mtu (essential
+    // when a custom pppoe_mtu < 1492 is configured).
     // Non-TCP GSO (SKB_GSO_UDP_L4) requires BPF_F_ADJ_ROOM_FIXED_GSO (otherwise -ENOTSUPP),
     // which keeps gso_size unchanged; reject superpackets whose per-segment size would
     // exceed the configured PPPoE inner MTU after adding the 8B PPPoE header.
-    if (skb->gso_segs > 1 && l4_proto != IPPROTO_TCP) {
-        __u32 l4_hdr_len = (l4_proto == IPPROTO_UDP) ? (__u32)sizeof(struct udphdr) : 0U;
-        if (l4_off > max_inner_eth_len || l4_hdr_len > max_inner_eth_len - l4_off)
-            return TC_ACT_SHOT;
-        __u32 seg_hdr_len = l4_off + l4_hdr_len;
-        if (skb->gso_size == 0 || skb->gso_size > max_inner_eth_len - seg_hdr_len)
-            return TC_ACT_SHOT;
+    if (skb->gso_segs > 1) {
+        if (l4_proto == IPPROTO_TCP) {
+            __u8 tcp_doff_byte = 0;
+            if (bpf_skb_load_bytes(skb, l4_off + 12U, &tcp_doff_byte, 1) < 0) return TC_ACT_SHOT;
+            __u32 tcp_hdr_len = ((__u32)(tcp_doff_byte >> 4)) * 4U;
+            if (tcp_hdr_len < sizeof(struct tcphdr)) return TC_ACT_SHOT;
+            if (skb->gso_size <= 8U) return TC_ACT_SHOT;
+            __u32 post_shrink_gso = skb->gso_size - 8U;
+            if (l4_off > max_inner_eth_len || tcp_hdr_len > max_inner_eth_len - l4_off)
+                return TC_ACT_SHOT;
+            __u32 seg_hdr_len = l4_off + tcp_hdr_len;
+            if (post_shrink_gso > max_inner_eth_len - seg_hdr_len) return TC_ACT_SHOT;
+        } else {
+            __u32 l4_hdr_len = (l4_proto == IPPROTO_UDP) ? (__u32)sizeof(struct udphdr) : 0U;
+            if (l4_off > max_inner_eth_len || l4_hdr_len > max_inner_eth_len - l4_off)
+                return TC_ACT_SHOT;
+            __u32 seg_hdr_len = l4_off + l4_hdr_len;
+            if (skb->gso_size == 0 || skb->gso_size > max_inner_eth_len - seg_hdr_len)
+                return TC_ACT_SHOT;
+        }
     }
 
     __u64 flags = (l4_proto == IPPROTO_TCP) ? 0ULL : (__u64)BPF_F_ADJ_ROOM_FIXED_GSO;

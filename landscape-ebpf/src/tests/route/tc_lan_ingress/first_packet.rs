@@ -790,13 +790,19 @@ fn lan_ingress_lan_map_nexthop_resolves_gateway_mac() {
 
 #[test]
 fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack() {
-    // Regression test for F-81: when the target WAN device has a 1492B PPPoE
-    // MTU, a 1500B non-GSO UDP packet must return TC_ACT_UNSPEC before MAC
-    // rewrite / bpf_redirect so Linux ip_forward() fragments DF=0 or emits
-    // ICMPv4 Fragmentation Needed (MTU 1492), while a 1492B packet stays on
-    // the fast-path redirect.
-    use crate::tests::helper::net::VethPair;
+    // Regression test for F-81 (P0-2 + P1-1): isolated NetNsGuard with explicit
+    // distinct ingress_ifindex (never colliding with WAN_IFINDEX). Verifies:
+    //   1) Non-GSO 1493..1500B UDP falls back to TC_ACT_UNSPEC on plain veth,
+    //      802.1Q VLAN (hard_header_len = 18), LAN_CACHE hit, and raw-L3 ingress;
+    //   2) Non-TCP UDP GSO (gso_segs > 1) exceeding MTU falls back to TC_ACT_UNSPEC
+    //      instead of silent TC_ACT_SHOT at tc_pppoe, while fitting UDP GSO stays fast-path;
+    //   3) TCP GSO fits 1492B PPPoE via 8B shrink, while custom MTU < 1492 falls back
+    //      oversized post-shrink TCP GSO segments to kernel PMTU.
+    use crate::tests::helper::net::{NetNsGuard, VethPair};
     use etherparse::PacketBuilder;
+
+    let ns = NetNsGuard::create("pmtu4");
+    let _enter = ns.enter();
 
     let veth = VethPair::create("pmtu");
     let mtu_set = std::process::Command::new("ip")
@@ -810,51 +816,6 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     );
     let wan_ifindex = veth.host_ifindex();
 
-    load_skel!("tc-lan-pmtu-1492", skel);
-    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
-    seed_flow_rule_under(&skel, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
-    let target_mac = MacAddr::from_str("02:22:33:44:55:66").unwrap();
-    seed_wan_slots(&skel, 5, wan_ifindex, false, Some(target_mac));
-    let gw_mac = MacAddr::from_str("02:55:66:77:88:99").unwrap();
-    let gw_dev = MacAddr::from_str("02:aa:bb:cc:dd:f0").unwrap();
-    insert_ip_mac_v4(&skel.maps.ip_mac_v4, wan_gateway(), gw_mac, gw_dev, wan_ifindex);
-
-    let build_udp_l3 = |l3_len: usize| {
-        let payload = vec![0x5Au8; l3_len - 20 - 8];
-        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
-            .ipv4(client_addr().octets(), remote_wan_addr().octets(), 64)
-            .udp(50000, 443);
-        let mut buf = Vec::with_capacity(builder.size(payload.len()));
-        builder.write(&mut buf, &payload).unwrap();
-        assert_eq!(buf.len(), 14 + l3_len);
-        buf
-    };
-
-    // 1500B > 1492B WAN MTU: must hand back to kernel stack untouched (no MAC rewrite, no redirect).
-    let pkt_1500 = build_udp_l3(1500);
-    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1500, &mut lan_ctx());
-    assert_eq!(ret, RET_UNSPEC, "1500B UDP packet for 1492B WAN must fall back to kernel PMTU");
-    assert_eq!(out, pkt_1500, "kernel fallback must preserve original Ethernet MACs untouched");
-    assert_eq!(forwarded, 0, "kernel fallback must not stamp forwarded cb flag");
-
-    // 1492B <= 1492B WAN MTU: must fast-path redirect and rewrite MACs normally.
-    let pkt_1492 = build_udp_l3(1492);
-    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1492, &mut lan_ctx());
-    assert_eq!(ret, RET_REDIRECT, "1492B UDP packet fits PPPoE MTU and must fast-path redirect");
-    assert_eq!(&out[0..6], &gw_mac.octets());
-    assert_eq!(&out[6..12], &target_mac.octets());
-    assert_eq!(forwarded, 1);
-
-    // Even after LAN_CACHE is populated by the 1492B packet, a subsequent 1500B
-    // packet hitting LAN_CACHE must STILL fall back to the kernel stack!
-    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1500, &mut lan_ctx());
-    assert_eq!(ret, RET_UNSPEC, "cached flow must still fall back to kernel PMTU for 1500B packet");
-    assert_eq!(out, pkt_1500);
-    assert_eq!(forwarded, 0);
-
-    // 802.1Q VLAN WAN subinterface (hard_header_len = 18, MTU = 1492):
-    // 1493B..1496B untagged LAN frames MUST still fall back instead of slipping
-    // past bpf_check_mtu's (dev->mtu + hard_header_len = 1510) check.
     let vlan_name = format!("{}.105", veth.host());
     let vlan_add = std::process::Command::new("ip")
         .args(["link", "add", "link", veth.host(), "name", &vlan_name, "type", "vlan", "id", "105"])
@@ -876,6 +837,158 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     );
     let vlan_ifindex = nix::net::if_::if_nametoindex(vlan_name.as_str()).expect("vlan ifindex");
 
+    let custom_veth = VethPair::create("pmtuc");
+    let custom_mtu = std::process::Command::new("ip")
+        .args(["link", "set", "dev", custom_veth.host(), "mtu", "1400"])
+        .output()
+        .expect("set custom veth mtu");
+    assert!(custom_mtu.status.success());
+    let custom_wan_ifindex = custom_veth.host_ifindex();
+
+    // Guarantee ingress_ifindex never collides with any WAN/VLAN target ifindex.
+    let ingress_ifindex = wan_ifindex.max(vlan_ifindex).max(custom_wan_ifindex) + 100;
+    assert_ne!(ingress_ifindex, wan_ifindex);
+    assert_ne!(ingress_ifindex, vlan_ifindex);
+    assert_ne!(ingress_ifindex, custom_wan_ifindex);
+    let make_ctx = || TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        ..Default::default()
+    };
+
+    load_skel!("tc-lan-pmtu-1492", skel);
+    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
+    seed_flow_rule_under(&skel, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
+    let target_mac = MacAddr::from_str("02:22:33:44:55:66").unwrap();
+    seed_wan_slots(&skel, 5, wan_ifindex, false, Some(target_mac));
+    let gw_mac = MacAddr::from_str("02:55:66:77:88:99").unwrap();
+    let gw_dev = MacAddr::from_str("02:aa:bb:cc:dd:f0").unwrap();
+    insert_ip_mac_v4(&skel.maps.ip_mac_v4, wan_gateway(), gw_mac, gw_dev, wan_ifindex);
+
+    let build_udp_l3 = |l3_len: usize| {
+        let payload = vec![0x5Au8; l3_len - 20 - 8];
+        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
+            .ipv4(client_addr().octets(), remote_wan_addr().octets(), 64)
+            .udp(50000, 443);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, &payload).unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+    let build_tcp_l3 = |l3_len: usize| {
+        let payload = vec![0x3Cu8; l3_len - 20 - 20];
+        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
+            .ipv4(client_addr().octets(), remote_wan_addr().octets(), 64)
+            .tcp(50001, 443, 1, 65535);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, &payload).unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+
+    // 1500B > 1492B WAN MTU: must hand back to kernel stack untouched (no MAC rewrite, no redirect).
+    let pkt_1500 = build_udp_l3(1500);
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "1500B UDP packet for 1492B WAN must fall back to kernel PMTU");
+    assert_eq!(out, pkt_1500, "kernel fallback must preserve original Ethernet MACs untouched");
+    assert_eq!(forwarded, 0, "kernel fallback must not stamp forwarded cb flag");
+
+    // 1492B <= 1492B WAN MTU: must fast-path redirect and rewrite MACs normally.
+    let pkt_1492 = build_udp_l3(1492);
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "1492B UDP packet fits PPPoE MTU and must fast-path redirect");
+    assert_eq!(&out[0..6], &gw_mac.octets());
+    assert_eq!(&out[6..12], &target_mac.octets());
+    assert_eq!(forwarded, 1);
+
+    // Even after LAN_CACHE is populated by the 1492B packet, a subsequent 1500B
+    // packet hitting LAN_CACHE must STILL fall back to the kernel stack!
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "cached flow must still fall back to kernel PMTU for 1500B packet");
+    assert_eq!(out, pkt_1500);
+    assert_eq!(forwarded, 0);
+
+    // UDP GSO (gso_segs=2): 1500B segment (gso_size=1472 -> 20+8+1472=1500 > 1492) MUST fall back
+    // instead of blackholing in tc_pppoe; 1492B segment (gso_size=1464) stays fast-path.
+    let udp_gso_pkt = build_udp_l3(200);
+    let mut udp_gso_over_ctx = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1472,
+        ..Default::default()
+    };
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &udp_gso_pkt, &mut udp_gso_over_ctx);
+    assert_eq!(ret, RET_UNSPEC, "oversized IPv4 UDP GSO must fall back to kernel stack");
+    assert_eq!(out, udp_gso_pkt);
+    assert_eq!(forwarded, 0);
+
+    let mut udp_gso_ok_ctx = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1464,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel, &udp_gso_pkt, &mut udp_gso_ok_ctx);
+    assert_eq!(ret, RET_REDIRECT, "1492B-segment IPv4 UDP GSO fits PPPoE MTU");
+    assert_eq!(forwarded, 1);
+
+    // TCP GSO (gso_segs=2, gso_size=1460 -> 20+20+1460-8 = 1492): fits 1492B PPPoE WAN fast-path.
+    let tcp_gso_pkt = build_tcp_l3(200);
+    let mut tcp_gso_1500_ctx = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1460,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_gso_pkt, &mut tcp_gso_1500_ctx);
+    assert_eq!(ret, RET_REDIRECT, "standard 1500B TCP GSO fits 1492B PPPoE after 8B shrink");
+    assert_eq!(forwarded, 1);
+
+    // Custom WAN MTU 1400 < 1492: 1500B TCP GSO (post-shrink 1492B > 1400B) MUST fall back,
+    // while 1408B TCP GSO (gso_size=1368 -> post-shrink 1400B <= 1400B) stays fast-path.
+    load_skel!("tc-lan-pmtu-custom-1400", skel_custom);
+    create_route4_cache_inner_map(&skel_custom.maps.rt4_cache_map, LAN_CACHE);
+    seed_flow_rule_under(&skel_custom, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
+    seed_wan_slots(&skel_custom, 5, custom_wan_ifindex, false, Some(target_mac));
+    insert_ip_mac_v4(
+        &skel_custom.maps.ip_mac_v4,
+        wan_gateway(),
+        gw_mac,
+        gw_dev,
+        custom_wan_ifindex,
+    );
+
+    let mut tcp_gso_custom_over = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1460,
+        ..Default::default()
+    };
+    let (ret, out, _mark, forwarded) =
+        run_lan_ingress(&skel_custom, &tcp_gso_pkt, &mut tcp_gso_custom_over);
+    assert_eq!(ret, RET_UNSPEC, "custom MTU 1400 must fall back 1492B post-shrink TCP GSO");
+    assert_eq!(out, tcp_gso_pkt);
+    assert_eq!(forwarded, 0);
+
+    let mut tcp_gso_custom_ok = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1368,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) =
+        run_lan_ingress(&skel_custom, &tcp_gso_pkt, &mut tcp_gso_custom_ok);
+    assert_eq!(ret, RET_REDIRECT, "post-shrink 1400B TCP GSO fits custom MTU 1400");
+    assert_eq!(forwarded, 1);
+
+    // 802.1Q VLAN WAN subinterface (hard_header_len = 18, MTU = 1492):
+    // 1493B..1496B untagged LAN frames MUST still fall back instead of slipping
+    // past bpf_check_mtu's (dev->mtu + hard_header_len = 1510) check.
     load_skel!("tc-lan-pmtu-vlan-1492", skel_vlan);
     create_route4_cache_inner_map(&skel_vlan.maps.rt4_cache_map, LAN_CACHE);
     seed_flow_rule_under(&skel_vlan, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
@@ -884,7 +997,7 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
 
     for l3_len in [1493usize, 1496, 1500] {
         let pkt = build_udp_l3(l3_len);
-        let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt, &mut lan_ctx());
+        let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt, &mut make_ctx());
         assert_eq!(
             ret, RET_UNSPEC,
             "VLAN WAN (hard_header_len=18, MTU=1492) must fall back {l3_len}B IPv4 packet"
@@ -894,7 +1007,7 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     }
 
     let pkt_1492 = build_udp_l3(1492);
-    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt_1492, &mut lan_ctx());
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt_1492, &mut make_ctx());
     assert_eq!(ret, RET_REDIRECT, "VLAN WAN must fast-path 1492B IPv4 packet");
     assert_eq!(forwarded, 1);
 
@@ -907,12 +1020,12 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     seed_wan_slots(&skel_raw, 5, wan_ifindex, false, None);
 
     let raw_1493 = &build_udp_l3(1493)[14..];
-    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1493, &mut lan_ctx());
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1493, &mut make_ctx());
     assert_eq!(ret, RET_UNSPEC, "raw L3 ingress 1493B packet must fall back for 1492B WAN");
     assert_eq!(forwarded, 0);
 
     let raw_1492 = &build_udp_l3(1492)[14..];
-    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1492, &mut lan_ctx());
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1492, &mut make_ctx());
     assert_eq!(ret, RET_REDIRECT, "raw L3 ingress 1492B packet must fast-path redirect");
     assert_eq!(forwarded, 1);
 }

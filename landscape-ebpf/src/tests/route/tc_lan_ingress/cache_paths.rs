@@ -433,3 +433,135 @@ fn lan_ingress_wan_cache_hit_without_wan_binding_is_inert() {
         .is_none()
     );
 }
+
+#[test]
+fn lan_ingress_wan_cache_wan_pin_and_five_tuple_oversized_packet_falls_back_to_kernel_stack() {
+    // Regression test for P1-3 (F-81): verify TC PMTU fallback on WAN_CACHE,
+    // 5-tuple WAN_PIN_CACHE, and FiveTuple ECMP (CONN_PIN_CACHE / route4_send_to_target_info).
+    use crate::maps::{Route4ConnKey, RouteConnValue, route::cache::WAN_PIN_CACHE};
+    use crate::tests::helper::{
+        map::{create_route4_conn_inner_map, lookup_inner_map},
+        net::{NetNsGuard, VethPair},
+    };
+    use etherparse::PacketBuilder;
+
+    let ns = NetNsGuard::create("pmtu4c");
+    let _enter = ns.enter();
+
+    let veth = VethPair::create("pmtuc4");
+    let mtu_set = std::process::Command::new("ip")
+        .args(["link", "set", "dev", veth.host(), "mtu", "1492"])
+        .output()
+        .expect("set veth mtu");
+    assert!(mtu_set.status.success());
+    let wan_ifindex = veth.host_ifindex();
+    let ingress_ifindex = wan_ifindex + 100;
+    assert_ne!(ingress_ifindex, wan_ifindex);
+    let make_ctx = || TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        ..Default::default()
+    };
+
+    let build_udp_l3 = |l3_len: usize, sport: u16, dport: u16| {
+        let payload = vec![0x5Au8; l3_len - 20 - 8];
+        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
+            .ipv4(client_addr().octets(), remote_wan_addr().octets(), 64)
+            .udp(sport, dport);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, &payload).unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+
+    // 1) 2-tuple WAN_CACHE hit PMTU fallback.
+    load_skel!("tc-lan-pmtu-wancache-v4", skel_wc);
+    create_route4_cache_inner_map(&skel_wc.maps.rt4_cache_map, WAN_CACHE);
+    put_rt4_cache_ifindex(
+        &skel_wc.maps.rt4_cache_map,
+        WAN_CACHE,
+        client_addr(),
+        remote_wan_addr(),
+        wan_ifindex,
+        false,
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel_wc.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        Some(IpAddr::V4(wan_gateway())),
+        24,
+        None,
+    );
+    let pkt_1500 = build_udp_l3(1500, 50000, 443);
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_wc, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "WAN_CACHE hit must fall back 1500B IPv4 packet");
+    assert_eq!(out, pkt_1500);
+    assert_eq!(forwarded, 0);
+    let pkt_1492 = build_udp_l3(1492, 50000, 443);
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_wc, &pkt_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "WAN_CACHE hit must redirect 1492B IPv4 packet");
+    assert_eq!(forwarded, 1);
+
+    // 2) 5-tuple WAN_PIN_CACHE hit PMTU fallback.
+    load_skel!("tc-lan-pmtu-wanpin-v4", skel_wp);
+    create_route4_conn_inner_map(&skel_wp.maps.rt4_conn_map);
+    crate::maps::wan::add_wan_ip(
+        &skel_wp.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        Some(IpAddr::V4(wan_gateway())),
+        24,
+        None,
+    );
+    let pin_key = Route4ConnKey {
+        saddr: client_addr().to_bits().to_be(),
+        daddr: remote_wan_addr().to_bits().to_be(),
+        sport: 51820u16.to_be(),
+        dport: 40000u16.to_be(),
+        l4_proto: 17,
+        _pad: [0; 3],
+    };
+    let pin_val = RouteConnValue { mark_value: 0, ifindex: wan_ifindex };
+    lookup_inner_map(&skel_wp.maps.rt4_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pin_key), as_bytes(&pin_val), MapFlags::ANY)
+        .unwrap();
+    let pin_1500 = build_udp_l3(1500, 51820, 40000);
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_wp, &pin_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "WAN_PIN_CACHE hit must fall back 1500B IPv4 packet");
+    assert_eq!(out, pin_1500);
+    assert_eq!(forwarded, 0);
+    let pin_1492 = build_udp_l3(1492, 51820, 40000);
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_wp, &pin_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "WAN_PIN_CACHE hit must redirect 1492B IPv4 packet");
+    assert_eq!(forwarded, 1);
+
+    // 3) FiveTuple ECMP (LAN_CACHE with ifindex == 0 -> route4_pick_wan_and_send_by_flow_id).
+    load_skel!("tc-lan-pmtu-5tuple-v4", skel_5t);
+    create_route4_cache_inner_map(&skel_5t.maps.rt4_cache_map, LAN_CACHE);
+    create_route4_conn_inner_map(&skel_5t.maps.rt4_conn_map);
+    let flow_id: u32 = 5;
+    let five_tuple_mode: u8 = 1;
+    skel_5t
+        .maps
+        .rt_flow_mode_map
+        .update(as_bytes(&flow_id), &[five_tuple_mode], MapFlags::ANY)
+        .unwrap();
+    seed_wan_slots(&skel_5t, flow_id, wan_ifindex, false, None);
+    put_rt4_cache_value(
+        &skel_5t.maps.rt4_cache_map,
+        LAN_CACHE,
+        client_addr(),
+        remote_wan_addr(),
+        0, // FiveTuple flow leaves ifindex=0 in 2-tuple LAN_CACHE
+        false,
+        FLOW_REDIRECT_MARK,
+    );
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_5t, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "FiveTuple ECMP path must fall back 1500B IPv4 packet");
+    assert_eq!(out, pkt_1500);
+    assert_eq!(forwarded, 0);
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_5t, &pkt_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "FiveTuple ECMP path must redirect 1492B IPv4 packet");
+    assert_eq!(forwarded, 1);
+}

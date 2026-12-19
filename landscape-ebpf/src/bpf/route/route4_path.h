@@ -483,7 +483,7 @@ static __always_inline int route4_send_to_target_info(struct __sk_buff *skb, u32
     }
 
     if (!target_info->is_docker &&
-        tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex)) {
+        tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex, false)) {
         return TC_ACT_UNSPEC;
     }
 
@@ -585,7 +585,8 @@ static __always_inline int route4_redirect_by_cached_target(struct __sk_buff *sk
         return TC_ACT_UNSPEC;
     }
 
-    if (!target->is_docker && tc_exceeds_target_mtu(skb, current_l3_offset, target->ifindex)) {
+    if (!target->is_docker &&
+        tc_exceeds_target_mtu(skb, current_l3_offset, target->ifindex, false)) {
         return TC_ACT_UNSPEC;
     }
 
@@ -643,7 +644,7 @@ static __always_inline int route4_redirect_wan_hit(struct __sk_buff *skb,
         return TC_ACT_OK;
     }
 
-    if (tc_exceeds_target_mtu(skb, current_l3_offset, target_ifindex)) {
+    if (tc_exceeds_target_mtu(skb, current_l3_offset, target_ifindex, false)) {
         return TC_ACT_UNSPEC;
     }
     tc_cb_mark_forwarded(skb, link_chain_id);

@@ -407,3 +407,136 @@ fn lan6_ingress_wan_cache_hit_without_wan_binding_is_inert() {
             .is_none()
     );
 }
+
+#[test]
+fn lan6_ingress_wan_cache_wan_pin_and_five_tuple_oversized_packet_falls_back_to_kernel_stack() {
+    // Regression test for P1-3 (F-81, IPv6): verify TC PMTU fallback on WAN_CACHE,
+    // 5-tuple WAN_PIN_CACHE, and FiveTuple ECMP path.
+    use crate::maps::{Route6ConnKey, RouteConnValue, route::cache::WAN_PIN_CACHE};
+    use crate::tests::helper::{
+        map::{create_route6_conn_inner_map, lookup_inner_map},
+        net::{NetNsGuard, VethPair},
+    };
+    use etherparse::PacketBuilder;
+
+    let ns = NetNsGuard::create("pmtu6c");
+    let _enter = ns.enter();
+
+    let veth = VethPair::create("pmtuc6");
+    let mtu_set = std::process::Command::new("ip")
+        .args(["link", "set", "dev", veth.host(), "mtu", "1492"])
+        .output()
+        .expect("set v6 veth mtu");
+    assert!(mtu_set.status.success());
+    let wan_ifindex = veth.host_ifindex();
+    let ingress_ifindex = wan_ifindex + 100;
+    assert_ne!(ingress_ifindex, wan_ifindex);
+    let make_ctx = || TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        ..Default::default()
+    };
+
+    let build_v6_udp = |l3_len: usize, sport: u16, dport: u16| {
+        let payload = vec![0x5Au8; l3_len - 40 - 8];
+        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
+            .ipv6(local_addr().octets(), remote_addr().octets(), 64)
+            .udp(sport, dport);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, &payload).unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
+
+    // 1) 2-tuple WAN_CACHE hit PMTU fallback.
+    load_skel!("tc-lan6-pmtu-wancache", skel_wc);
+    create_route6_cache_inner_map(&skel_wc.maps.rt6_cache_map, WAN_CACHE);
+    put_rt6_cache_value(
+        &skel_wc.maps.rt6_cache_map,
+        WAN_CACHE,
+        local_addr(),
+        remote_addr(),
+        wan_ifindex,
+        false,
+        0,
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel_wc.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V6(wan_self_addr()),
+        Some(IpAddr::V6(gateway_addr())),
+        64,
+        None,
+    );
+    let pkt_1500 = build_v6_udp(1500, 50000, 443);
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel_wc, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "WAN_CACHE hit must fall back 1500B IPv6 packet");
+    assert_eq!(out, pkt_1500);
+    assert_eq!(forwarded, 0);
+    let pkt_1492 = build_v6_udp(1492, 50000, 443);
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel_wc, &pkt_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "WAN_CACHE hit must redirect 1492B IPv6 packet");
+    assert_eq!(forwarded, 1);
+
+    // 2) 5-tuple WAN_PIN_CACHE hit PMTU fallback.
+    load_skel!("tc-lan6-pmtu-wanpin", skel_wp);
+    create_route6_conn_inner_map(&skel_wp.maps.rt6_conn_map);
+    crate::maps::wan::add_wan_ip(
+        &skel_wp.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V6(wan_self_addr()),
+        Some(IpAddr::V6(gateway_addr())),
+        64,
+        None,
+    );
+    let pin_key = Route6ConnKey {
+        saddr: local_addr().octets(),
+        daddr: remote_addr().octets(),
+        sport: 51820u16.to_be(),
+        dport: 40000u16.to_be(),
+        l4_proto: 17,
+        _pad: [0; 3],
+    };
+    let pin_val = RouteConnValue { mark_value: 0, ifindex: wan_ifindex };
+    lookup_inner_map(&skel_wp.maps.rt6_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pin_key), as_bytes(&pin_val), MapFlags::ANY)
+        .unwrap();
+    let pin_1500 = build_v6_udp(1500, 51820, 40000);
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel_wp, &pin_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "WAN_PIN_CACHE hit must fall back 1500B IPv6 packet");
+    assert_eq!(out, pin_1500);
+    assert_eq!(forwarded, 0);
+    let pin_1492 = build_v6_udp(1492, 51820, 40000);
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel_wp, &pin_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "WAN_PIN_CACHE hit must redirect 1492B IPv6 packet");
+    assert_eq!(forwarded, 1);
+
+    // 3) FiveTuple ECMP path PMTU fallback.
+    load_skel!("tc-lan6-pmtu-5tuple", skel_5t);
+    create_route6_cache_inner_map(&skel_5t.maps.rt6_cache_map, LAN_CACHE);
+    create_route6_conn_inner_map(&skel_5t.maps.rt6_conn_map);
+    let flow_id: u32 = 5;
+    let five_tuple_mode: u8 = 1;
+    skel_5t
+        .maps
+        .rt_flow_mode_map
+        .update(as_bytes(&flow_id), &[five_tuple_mode], MapFlags::ANY)
+        .unwrap();
+    seed_wan_slots(&skel_5t, flow_id, wan_ifindex, false, None);
+    put_rt6_cache_value(
+        &skel_5t.maps.rt6_cache_map,
+        LAN_CACHE,
+        local_addr(),
+        remote_addr(),
+        0,
+        false,
+        FLOW_REDIRECT_MARK,
+    );
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel_5t, &pkt_1500, &mut make_ctx());
+    assert_eq!(ret, RET_UNSPEC, "FiveTuple ECMP path must fall back 1500B IPv6 packet");
+    assert_eq!(out, pkt_1500);
+    assert_eq!(forwarded, 0);
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel_5t, &pkt_1492, &mut make_ctx());
+    assert_eq!(ret, RET_REDIRECT, "FiveTuple ECMP path must redirect 1492B IPv6 packet");
+    assert_eq!(forwarded, 1);
+}

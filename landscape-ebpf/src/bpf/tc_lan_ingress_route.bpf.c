@@ -44,7 +44,7 @@ static __always_inline int tc_route4_pick_wan_in_lan(struct __sk_buff *skb, u32 
 
     if (target_info->ifindex != skb->ingress_ifindex) {
         if (!target_info->is_docker &&
-            tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex)) {
+            tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex, false)) {
             return TC_ACT_UNSPEC;
         }
 
@@ -114,7 +114,7 @@ static __always_inline int tc_route6_pick_wan_in_lan(struct __sk_buff *skb, u32 
 
     if (target_info->ifindex != skb->ingress_ifindex) {
         if (!target_info->is_docker &&
-            tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex)) {
+            tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex, true)) {
             return TC_ACT_UNSPEC;
         }
 

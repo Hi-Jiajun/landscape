@@ -770,13 +770,17 @@ fn lan6_ingress_lan_map_nexthop_resolves_gateway_mac() {
 
 #[test]
 fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack() {
-    // Regression test for F-81 (IPv6 + 802.1Q VLAN WAN MTU 1492): 1493B..1500B
-    // non-GSO IPv6 packets must fall back to Linux ip6_forward() so standard
-    // ICMPv6 Packet Too Big (MTU 1492) is emitted, while 1492B stays fast-path.
-    use crate::tests::helper::net::VethPair;
+    // Regression test for F-81 (P0-2 + P1-1, IPv6 + 802.1Q VLAN WAN MTU 1492):
+    // isolated NetNsGuard with explicit distinct ingress_ifindex. Verifies
+    // 1493B..1500B non-GSO, oversized UDP GSO, and custom-MTU TCP GSO fallback.
+    use crate::tests::helper::net::{NetNsGuard, VethPair};
     use etherparse::PacketBuilder;
 
+    let ns = NetNsGuard::create("pmtu6");
+    let _enter = ns.enter();
+
     let veth = VethPair::create("pmtu6");
+    let wan_ifindex = veth.host_ifindex();
     let vlan_name = format!("{}.105", veth.host());
     let vlan_add = std::process::Command::new("ip")
         .args(["link", "add", "link", veth.host(), "name", &vlan_name, "type", "vlan", "id", "105"])
@@ -798,6 +802,24 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
     );
     let vlan_ifindex = nix::net::if_::if_nametoindex(vlan_name.as_str()).expect("vlan ifindex");
 
+    let custom_veth = VethPair::create("pmtu6c");
+    let custom_mtu = std::process::Command::new("ip")
+        .args(["link", "set", "dev", custom_veth.host(), "mtu", "1400"])
+        .output()
+        .expect("set custom v6 veth mtu");
+    assert!(custom_mtu.status.success());
+    let custom_wan_ifindex = custom_veth.host_ifindex();
+
+    let ingress_ifindex = wan_ifindex.max(vlan_ifindex).max(custom_wan_ifindex) + 100;
+    assert_ne!(ingress_ifindex, wan_ifindex);
+    assert_ne!(ingress_ifindex, vlan_ifindex);
+    assert_ne!(ingress_ifindex, custom_wan_ifindex);
+    let make_ctx = || TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        ..Default::default()
+    };
+
     load_skel!("tc-lan6-pmtu-vlan-1492", skel);
     create_route6_cache_inner_map(&skel.maps.rt6_cache_map, LAN_CACHE);
     seed_flow_rule_under(&skel, 0, remote_addr(), FLOW_REDIRECT_MARK);
@@ -817,10 +839,20 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
         assert_eq!(buf.len(), 14 + l3_len);
         buf
     };
+    let build_v6_tcp_l3 = |l3_len: usize| {
+        let payload = vec![0x3Cu8; l3_len - 40 - 20];
+        let builder = PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 2], CLIENT_MAC)
+            .ipv6(local_addr().octets(), remote_addr().octets(), 64)
+            .tcp(50001, 443, 1, 65535);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, &payload).unwrap();
+        assert_eq!(buf.len(), 14 + l3_len);
+        buf
+    };
 
     for l3_len in [1493usize, 1496, 1500] {
         let pkt = build_v6_udp_l3(l3_len);
-        let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt, &mut lan_ctx());
+        let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt, &mut make_ctx());
         assert_eq!(
             ret, RET_UNSPEC,
             "VLAN WAN (hard_header_len=18, MTU=1492) must fall back {l3_len}B IPv6 packet"
@@ -830,7 +862,7 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
     }
 
     let pkt_1492 = build_v6_udp_l3(1492);
-    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt_1492, &mut lan_ctx());
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt_1492, &mut make_ctx());
     assert_eq!(ret, RET_REDIRECT, "1492B IPv6 packet must fast-path redirect on VLAN WAN");
     assert_eq!(&out[0..6], &gw_mac.octets());
     assert_eq!(&out[6..12], &target_mac.octets());
@@ -838,8 +870,71 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
 
     // Subsequent oversized IPv6 packet hitting LAN_CACHE must STILL fall back.
     let pkt_1496 = build_v6_udp_l3(1496);
-    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt_1496, &mut lan_ctx());
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &pkt_1496, &mut make_ctx());
     assert_eq!(ret, RET_UNSPEC);
     assert_eq!(out, pkt_1496);
+    assert_eq!(forwarded, 0);
+
+    // IPv6 UDP GSO (40+8+1452=1500 > 1492 -> fallback; 40+8+1444=1492 -> fast-path).
+    let udp_gso = build_v6_udp_l3(200);
+    let mut udp_over = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1452,
+        ..Default::default()
+    };
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &udp_gso, &mut udp_over);
+    assert_eq!(ret, RET_UNSPEC, "oversized IPv6 UDP GSO must fall back to kernel stack");
+    assert_eq!(out, udp_gso);
+    assert_eq!(forwarded, 0);
+
+    let mut udp_ok = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1444,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel, &udp_gso, &mut udp_ok);
+    assert_eq!(ret, RET_REDIRECT, "1492B-segment IPv6 UDP GSO fits PPPoE MTU");
+    assert_eq!(forwarded, 1);
+
+    // IPv6 TCP GSO on 1492B WAN vs custom 1400B WAN.
+    let tcp_gso = build_v6_tcp_l3(200);
+    let mut tcp_1500 = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1440,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel, &tcp_gso, &mut tcp_1500);
+    assert_eq!(ret, RET_REDIRECT, "1500B IPv6 TCP GSO fits 1492B PPPoE after 8B shrink");
+    assert_eq!(forwarded, 1);
+
+    load_skel!("tc-lan6-pmtu-custom-1400", skel_custom);
+    create_route6_cache_inner_map(&skel_custom.maps.rt6_cache_map, LAN_CACHE);
+    seed_flow_rule_under(&skel_custom, 0, remote_addr(), FLOW_REDIRECT_MARK);
+    seed_wan_slots(&skel_custom, 5, custom_wan_ifindex, false, Some(target_mac));
+    insert_ip_mac_v6(
+        &skel_custom.maps.ip_mac_v6,
+        gateway_addr(),
+        gw_mac,
+        gw_dev,
+        custom_wan_ifindex,
+    );
+
+    let mut tcp_custom_over = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1440,
+        ..Default::default()
+    };
+    let (ret, out, _mark, forwarded) =
+        run_lan6_ingress(&skel_custom, &tcp_gso, &mut tcp_custom_over);
+    assert_eq!(ret, RET_UNSPEC, "custom IPv6 MTU 1400 must fall back 1492B post-shrink TCP GSO");
+    assert_eq!(out, tcp_gso);
     assert_eq!(forwarded, 0);
 }
