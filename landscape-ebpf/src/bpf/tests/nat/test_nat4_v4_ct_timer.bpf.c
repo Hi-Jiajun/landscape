@@ -42,6 +42,11 @@ struct napt_ct_resolve_test_input {
     __u8 pad[3];
 };
 
+struct napt_ct_release_race_test_input {
+    struct napt_ct_key key;
+    __u64 observed_state_ref;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
@@ -177,6 +182,57 @@ int napt_ct_resolve_test(struct __sk_buff *skb) {
     if (value) {
         result->status = value->status;
         result->gen = value->from_wan_gen;
+    }
+    return TC_ACT_OK;
+}
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, struct napt_ct_release_race_test_input);
+    __uint(max_entries, 1);
+} napt_ct_release_race_test_input SEC(".maps");
+
+SEC("tc")
+int napt_ct_release_ref_race_test(struct __sk_buff *skb) {
+    (void)skb;
+    __u32 index = 0;
+    struct napt_ct_release_race_test_input *input =
+        bpf_map_lookup_elem(&napt_ct_release_race_test_input, &index);
+    struct napt_ct_timer_test_result *result = napt_test_result();
+
+    if (!input || !result) return TC_ACT_SHOT;
+
+    __builtin_memset(result, 0, sizeof(*result));
+    result->queue_push_ret = -2;
+
+    struct napt_ct_value *value = bpf_map_lookup_elem(&napt_ct, &input->key);
+    if (!value) return TC_ACT_SHOT;
+
+    __be16 external_port = value->external_port;
+    struct napt_from_wan_value *mapping = napt_wan_lookup(input->key.proto, external_port);
+    if (!mapping) return TC_ACT_SHOT;
+
+    __u64 next_timeout = 0;
+    result->action =
+        napt_ct_release_ref(&input->key, value, mapping, input->observed_state_ref, &next_timeout);
+    result->next_timeout = next_timeout;
+    result->external_port = external_port;
+
+    value = bpf_map_lookup_elem(&napt_ct, &input->key);
+    result->timer_exists = value ? 1 : 0;
+    if (value) {
+        result->status = value->status;
+        result->client_status = value->client_status;
+        result->server_status = value->server_status;
+    }
+
+    mapping = napt_wan_lookup(input->key.proto, external_port);
+    result->wan_exists = mapping ? 1 : 0;
+    if (mapping) {
+        result->kind = mapping->kind;
+        result->state_ref = mapping->state_ref;
+        result->gen = mapping->generation;
     }
     return TC_ACT_OK;
 }

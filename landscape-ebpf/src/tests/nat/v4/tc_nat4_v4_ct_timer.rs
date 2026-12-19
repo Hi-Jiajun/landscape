@@ -28,6 +28,7 @@ const CT_ACTIVE: u64 = 20;
 const CT_IDLE_1: u64 = 30;
 const CT_IDLE_2: u64 = 31;
 const CT_RELEASE: u64 = 40;
+const CT_RELEASE_REF: u64 = 49;
 const CT_DELETE_EGRESS: u64 = 50;
 const CT_DELETE_INGRESS: u64 = 51;
 const CT_PUSH_QUEUE: u64 = 52;
@@ -257,6 +258,37 @@ fn run_resolve(
 fn lookup_wan<M: MapCore>(map: &M, proto: u8) -> Option<types::napt_from_wan_value> {
     let key = wan_index(proto, NAT_PORT).to_ne_bytes();
     map.lookup(&key, MapFlags::ANY).unwrap().map(|bytes| read_unaligned(&bytes))
+}
+
+fn run_release_ref_race(
+    skel: &TestNat4V4CtTimerSkel<'_>,
+    proto: u8,
+    observed_state_ref: u64,
+) -> types::napt_ct_timer_test_result {
+    let input = types::napt_ct_release_race_test_input { key: ct_key(proto), observed_state_ref };
+    let key = 0u32;
+    skel.maps
+        .napt_ct_release_race_test_input
+        .update(as_bytes(&key), as_bytes(&input), MapFlags::ANY)
+        .unwrap();
+
+    let data = vec![0u8; 64];
+    let input = ProgramInput { data_in: Some(&data), ..Default::default() };
+    let ret = skel
+        .progs
+        .napt_ct_release_ref_race_test
+        .test_run(input)
+        .expect("test_run failed")
+        .return_value as i32;
+    assert_eq!(ret, 0);
+
+    let bytes = skel
+        .maps
+        .napt_ct_timer_test_result
+        .lookup(as_bytes(&key), MapFlags::ANY)
+        .unwrap()
+        .expect("missing result");
+    read_unaligned::<types::napt_ct_timer_test_result>(&bytes)
 }
 
 fn assert_dynamic_mapping(skel: &TestNat4V4CtTimerSkel<'_>, state: u64, refs: u64) {
@@ -604,5 +636,69 @@ mod tests {
             assert_eq!(result.status, CT_DELETE_EGRESS, "cleanup state must not be reactivated");
             assert_eq!(result.client_status, 1);
         });
+    }
+
+    #[test]
+    fn advance_does_not_reactivate_release_ref_state() {
+        with_skel(|skel| {
+            put_ct(&skel.maps.napt_ct, PROTO_TCP, &ct_value(CT_RELEASE_REF, GENERATION, 0));
+
+            let result = run_advance(skel, PROTO_TCP, 1, 1);
+            assert_eq!(
+                result.status, CT_RELEASE_REF,
+                "CT_RELEASE_REF is owned by cleanup and must not be reactivated"
+            );
+        });
+    }
+
+    #[test]
+    fn release_ref_cas_contention_retries_and_closes_without_leaking_mapping() {
+        with_skel(|skel| {
+            put_lan(&skel.maps.napt_from_lan, PROTO_UDP, &lan_value(KIND_DYNAMIC, GENERATION));
+            put_wan(
+                &skel.maps.napt_from_wan,
+                PROTO_UDP,
+                &wan_value(KIND_DYNAMIC, GENERATION, state_ref(STATE_ACTIVE, 1)),
+            );
+            put_ct(&skel.maps.napt_ct, PROTO_UDP, &ct_value(CT_RELEASE_REF, GENERATION, 0));
+
+            // Simulate multicore race: this CPU observed (ACTIVE, 2) before another
+            // CPU decremented state_ref to (ACTIVE, 1). CAS must fail and restart
+            // in CT_RELEASE_REF instead of deleting the CT and stranding (ACTIVE, 1).
+            let contended = run_release_ref_race(skel, PROTO_UDP, state_ref(STATE_ACTIVE, 2));
+            assert_eq!(contended.action, STEP_RESTART);
+            assert_eq!(contended.timer_exists, 1, "CT must survive CAS contention to retry");
+            assert_eq!(contended.status, CT_RELEASE_REF);
+            assert_eq!(contended.next_timeout, DELETE_RETRY_INTERVAL);
+            assert_dynamic_mapping(skel, STATE_ACTIVE, 1);
+
+            // Next timer tick observes (ACTIVE, 1), atomically closes the mapping,
+            // and enters CT_DELETE_EGRESS cleanly.
+            let retry = run_step(skel, PROTO_UDP, false);
+            assert_eq!(retry.action, STEP_RESTART);
+            assert_eq!(retry.status, CT_DELETE_EGRESS);
+            assert_eq!(retry.next_timeout, DELETE_RETRY_INTERVAL);
+            assert_dynamic_mapping(skel, STATE_CLOSED, 1);
+        });
+    }
+
+    #[test]
+    fn resolve_preserves_cleanup_and_pending_ct_on_generation_mismatch() {
+        for status in
+            [CT_PENDING_REF, CT_RELEASE_REF, CT_DELETE_EGRESS, CT_DELETE_INGRESS, CT_PUSH_QUEUE]
+        {
+            with_skel(|skel| {
+                put_ct(&skel.maps.napt_ct, PROTO_TCP, &ct_value(status, GENERATION, 0));
+
+                let result = run_resolve(skel, PROTO_TCP, GENERATION + 1, KIND_DYNAMIC);
+                assert_eq!(result.action, 0, "unusable CT status {status} must not resolve");
+                assert_eq!(
+                    result.timer_exists, 1,
+                    "napt_ct_resolve must not delete CT in status {status} or its bpf_timer and port leak"
+                );
+                assert_eq!(result.status, status);
+                assert_eq!(result.r#gen, GENERATION);
+            });
+        }
     }
 }

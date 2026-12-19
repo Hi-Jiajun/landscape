@@ -27,8 +27,10 @@ enum napt_ct_status {
     NAPT_CT_IDLE_1 = 30ULL,
     NAPT_CT_IDLE_2 = 31ULL,
     NAPT_CT_RELEASE = 40ULL,
-    NAPT_CT_CLEAN_START = 50ULL,
-    NAPT_CT_DELETE_EGRESS = NAPT_CT_CLEAN_START,
+    /* Cleanup owns the CT from this point on. */
+    NAPT_CT_CLEAN_START = 49ULL,
+    NAPT_CT_RELEASE_REF = NAPT_CT_CLEAN_START,
+    NAPT_CT_DELETE_EGRESS = 50ULL,
     NAPT_CT_DELETE_INGRESS = 51ULL,
     NAPT_CT_PUSH_QUEUE = 52ULL,
 };
@@ -72,6 +74,34 @@ static __always_inline u32 napt_ct_restart(struct napt_ct_value *value, __u64 cu
     return NAPT_TIMER_STEP_RESTART;
 }
 
+static __always_inline u32 napt_ct_release_ref(struct napt_ct_key *key, struct napt_ct_value *value,
+                                               struct napt_from_wan_value *mapping, __u64 observed,
+                                               __u64 *next_timeout) {
+    __u64 refs = napt_state_refs(observed);
+    if (napt_state_get(observed) != NAPT_WAN_STATE_ACTIVE || refs == 0) return napt_ct_delete(key);
+
+    /*
+     * Single atomic CAS handles both decrementing a shared mapping (refs > 1)
+     * and closing the last reference (refs == 1 -> CLOSED, 1), eliminating the
+     * close_last/ref_dec TOCTOU gap. On CAS contention, keep status at
+     * NAPT_CT_RELEASE_REF and retry on the next timer tick instead of deleting
+     * the CT and leaking the mapping reference forever.
+     */
+    __u64 next = refs == 1 ? napt_state_make(NAPT_WAN_STATE_CLOSED, 1) : observed - 1;
+    if (!__sync_bool_compare_and_swap(&mapping->state_ref, observed, next)) {
+        *next_timeout = NAPT_DELETE_RETRY_INTERVAL_NS;
+        return NAPT_TIMER_STEP_RESTART;
+    }
+
+    if (refs == 1) {
+        value->status = NAPT_CT_DELETE_EGRESS;
+        *next_timeout = NAPT_DELETE_RETRY_INTERVAL_NS;
+        return NAPT_TIMER_STEP_RESTART;
+    }
+
+    return napt_ct_delete(key);
+}
+
 static __always_inline __u64 napt_ct_wait_ns(const struct napt_ct_key *key,
                                              const struct napt_ct_value *value) {
     if (key->proto == IPV4_PROTO_UDP) return NAPT_UDP_TIMEOUT_NS;
@@ -105,11 +135,14 @@ static __always_inline u32 napt_ct_timer_step(struct napt_ct_key *key, struct na
     if (current == NAPT_CT_PENDING_REF) return napt_ct_delete(key);
 
     if (current == NAPT_CT_RELEASE) {
-        if (!__sync_bool_compare_and_swap(&value->status, NAPT_CT_RELEASE, NAPT_CT_CLEAN_START))
+        if (!__sync_bool_compare_and_swap(&value->status, NAPT_CT_RELEASE, NAPT_CT_RELEASE_REF))
             return NAPT_TIMER_STEP_RESTART;
 
-        ret = napt_metric_try_report(key, value, NAPT_METRIC_DELETE);
+        (void)napt_metric_try_report(key, value, NAPT_METRIC_DELETE);
+        current = NAPT_CT_RELEASE_REF;
+    }
 
+    if (current == NAPT_CT_RELEASE_REF) {
         if (value->is_static) return napt_ct_delete(key);
 
         struct napt_from_wan_value *mapping = napt_wan_lookup(key->proto, value->external_port);
@@ -117,14 +150,7 @@ static __always_inline u32 napt_ct_timer_step(struct napt_ct_key *key, struct na
             mapping->generation != value->from_wan_gen)
             return napt_ct_delete(key);
 
-        if (napt_wan_close_last(mapping) == 0) {
-            *next_timeout = NAPT_DELETE_RETRY_INTERVAL_NS;
-            return NAPT_TIMER_STEP_RESTART;
-        }
-
-        if (napt_wan_ref_dec(mapping) == 0) return napt_ct_delete(key);
-
-        return napt_ct_delete(key);
+        return napt_ct_release_ref(key, value, mapping, mapping->state_ref, next_timeout);
     }
 
     if (current == NAPT_CT_DELETE_EGRESS) {
@@ -321,14 +347,18 @@ static __always_inline int napt_ct_resolve(const struct napt_ct_key *key,
                                            struct napt_ct_value **value_out) {
     struct napt_ct_value *value = bpf_map_lookup_elem(&napt_ct, key);
 
-    if (!value) return -1;
+    /*
+     * Once a CT enters cleanup (or while PENDING_REF), the timer owns its
+     * lifecycle. Never delete it on generation mismatch, or its active
+     * bpf_timer will be canceled and the previous external port leaked.
+     */
+    if (!value || !napt_ct_status_usable(value->status)) return -1;
 
     if (mapping && mapping->kind == NAPT_MAPPING_DYNAMIC &&
         value->from_wan_gen != mapping->generation) {
         bpf_map_delete_elem(&napt_ct, key);
         return -1;
     }
-    if (!napt_ct_status_usable(value->status)) return -1;
 
     *value_out = value;
     return 0;
