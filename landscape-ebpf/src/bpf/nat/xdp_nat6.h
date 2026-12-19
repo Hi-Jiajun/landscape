@@ -45,8 +45,8 @@ static __always_inline int xdp_update_ipv6_cache_value(u32 mark, const struct in
                                                        const struct in6_addr *dst_addr,
                                                        __be16 dport,
                                                        struct nat6_timer_value *value) {
-    COPY_ADDR_FROM(value->client_prefix, src_addr->in6_u.u6_addr8);
     if (!value->is_static) {
+        COPY_ADDR_FROM(value->client_prefix, src_addr->in6_u.u6_addr8);
         bool is_ancestor =
             ip_addr_equal_x(dst_addr, &value->trigger_addr) && dport == value->trigger_port;
         if (is_ancestor) {
@@ -100,15 +100,25 @@ xdp_create_ct6_ingress(u32 wan_if, u32 mark, const struct ip6_scan_offsets *off,
 
 static __always_inline struct nat6_timer_value *
 xdp_lookup_ct6_egress(u32 mark, const struct ip6_scan_offsets *off, const struct in6_addr *src_addr,
-                      const struct in6_addr *dst_addr, __be16 sport, __be16 dport, u8 npt_id_mask) {
+                      const struct in6_addr *dst_addr, __be16 sport, __be16 dport, u8 npt_id_mask,
+                      bool *static_prefix_mismatch) {
     struct nat6_timer_key key = {0};
     key.client_port = sport;
     COPY_ADDR_FROM(key.client_suffix, src_addr->in6_u.u6_addr8 + 8);
     key.id_byte = src_addr->in6_u.u6_addr8[7] & npt_id_mask;
     key.l4_protocol = off->l4_protocol;
 
+    *static_prefix_mismatch = false;
+
     struct nat6_timer_value *value = bpf_map_lookup_elem(&nat6_timer_map, &key);
     if (value) {
+        if (value->is_static) {
+            if (!nat6_prefix_exact_equal(value->client_prefix, src_addr)) {
+                *static_prefix_mismatch = true;
+                return NULL;
+            }
+            return value;
+        }
         if (!xdp_nat6_is_icmp_error(off) &&
             !nat6_is_same_prefix(value->client_prefix, src_addr, npt_id_mask)) {
             xdp_update_ipv6_cache_value(mark, src_addr, dst_addr, dport, value);
@@ -161,8 +171,10 @@ static __always_inline int xdp_ipv6_egress_prefix_check_and_replace(
     bool is_icmpx_error = xdp_nat6_is_icmp_error(off);
     bool is_non_initial = xdp_nat6_is_non_initial_frag(off);
 
-    struct nat6_timer_value *ct_value =
-        xdp_lookup_ct6_egress(mark, off, src_addr, dst_addr, sport, dport, npt_id_mask);
+    bool static_prefix_mismatch = false;
+    struct nat6_timer_value *ct_value = xdp_lookup_ct6_egress(
+        mark, off, src_addr, dst_addr, sport, dport, npt_id_mask, &static_prefix_mismatch);
+    if (static_prefix_mismatch) return -1;
     if (ct_value) {
         if (!is_icmpx_error) {
             if (!is_non_initial) {
@@ -174,8 +186,10 @@ static __always_inline int xdp_ipv6_egress_prefix_check_and_replace(
         goto do_xdp_nptv6;
     }
 
-    struct static_nat6_mapping_value *static_val =
-        nat6_check_egress_static(ct_proto, src_addr, sport);
+    struct static_nat6_mapping_value *static_val = NULL;
+    enum nat6_egress_static_result static_res = nat6_check_egress_static(
+        ct_proto, src_addr, sport, wan_ro_prefix6.q, wan_ro_npt_mask, &static_val);
+    if (static_res == NAT6_EGRESS_STATIC_CONFLICT) return -1;
 
     bool allow_create =
         !is_non_initial && nat6_allows_create_pkt(ct_proto, off->tcp_phase, is_icmpx_error);
@@ -322,6 +336,17 @@ static __always_inline int xdp_ipv6_ingress_prefix_check_and_replace(
         }
 
         COPY_ADDR_FROM(&local_client_prefix, ct_value->client_prefix);
+
+        __be64 dst_prefix;
+        __builtin_memcpy(&dst_prefix, dst_addr->in6_u.u6_addr32, 8);
+        if (ct_value->need_prefix_replace) {
+            __be64 expected_wan_prefix =
+                (local_client_prefix & wan_ro_npt_mask) | (wan_ro_prefix6.q & ~wan_ro_npt_mask);
+            if (dst_prefix != expected_wan_prefix) return -1;
+        } else if ((dst_prefix & ~wan_ro_npt_mask) != (wan_ro_prefix6.q & ~wan_ro_npt_mask)) {
+            return -1;
+        }
+
         if (!is_icmpx_error) {
             if (!is_non_initial) {
                 nat6_ct_advance_pkt(ct_proto, off->tcp_phase, NAT_MAPPING_INGRESS, ct_value);
@@ -329,8 +354,6 @@ static __always_inline int xdp_ipv6_ingress_prefix_check_and_replace(
             xdp_nat6_metric_accumulate(data, data_end, true, ct_value);
         }
 
-        __be64 dst_prefix;
-        __builtin_memcpy(&dst_prefix, dst_addr->in6_u.u6_addr32, 8);
         if (!ct_value->need_prefix_replace || local_client_prefix == dst_prefix) {
             return ct_is_static ? 1 : 0;
         }
@@ -338,7 +361,8 @@ static __always_inline int xdp_ipv6_ingress_prefix_check_and_replace(
         goto do_xdp_ingress_nptv6;
     }
 
-    map_ret = nat6_check_ingress_static(ct_proto, dst_addr, dport, &local_client_prefix);
+    map_ret = nat6_check_ingress_static(ct_proto, dst_addr, dport, wan_ro_prefix6.q,
+                                        wan_ro_npt_mask, &local_client_prefix);
     is_static = (map_ret != NAT6_STATIC_MISS);
     need_prefix_replace = (map_ret == NAT6_STATIC_REPLACE);
     *out_is_static = is_static;

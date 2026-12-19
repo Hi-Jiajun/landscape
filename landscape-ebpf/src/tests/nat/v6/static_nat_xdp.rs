@@ -464,3 +464,117 @@ fn xdp_nat6_non_initial_fragments_skip_l4_csum_and_preserve_mac_and_flow_label()
     assert_eq!(&di2[38..46], &lan_host().octets()[..8]);
     assert_eq!(&di2[46..], &in2[46..]);
 }
+
+#[test]
+fn xdp_static_nat6_blocks_cross_subnet_nibble_collision_and_prefix_mismatch() {
+    const XDP_DROP: u32 = 1;
+
+    let mut builder = XdpNat6SkelBuilder::default();
+    let pin_root = crate::tests::isolated_pin_root("nat-v6-xdp-static-prefix-isolation");
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open_skel = builder.open(&mut open_object).unwrap();
+    {
+        let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(wan_ip()));
+        rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(60);
+        rodata.current_ifindex = IFINDEX;
+    }
+    let skel = open_skel.load().unwrap();
+
+    crate::maps::nat::add_static_nat6_mapping(
+        &skel.maps.nat6_static_map,
+        vec![StaticNatMappingV6Item { port: 80, lan_ip: lan_host(), l4_protocol: 17 }],
+    );
+
+    let colliding_attacker = Ipv6Addr::from_str("fd00:dead:beef:1115::100").unwrap();
+    let benign_other_vlan = Ipv6Addr::from_str("fd00:dead:beef:1112::100").unwrap();
+    let benign_wan_npt = Ipv6Addr::from_str("2409:8888:6666:4f22::100").unwrap();
+
+    // 1) Pre-CT squatting blocked.
+    let squat = build_ipv6_udp(colliding_attacker, remote(), 80, 9999);
+    let mut out = vec![0u8; squat.len() + 8];
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&squat),
+            data_out: Some(&mut out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_DROP);
+
+    // 2) Legitimate ingress establishes static CT.
+    let legit_in = build_ipv6_udp(remote(), wan_npt_addr(), 9999, 80);
+    let mut in_out = vec![0u8; legit_in.len() + XDP_PIPE_META_LEN];
+    let r = skel
+        .progs
+        .ingress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&legit_in),
+            data_out: Some(&mut in_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_PASS);
+    assert_eq!(packet_destination(r.data.as_deref().unwrap()), lan_host());
+
+    // 3) Post-CT hijack attempt dropped and static CT client_prefix preserved.
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&squat),
+            data_out: Some(&mut out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_DROP);
+
+    let r = skel
+        .progs
+        .ingress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&legit_in),
+            data_out: Some(&mut in_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_PASS);
+    assert_eq!(packet_destination(r.data.as_deref().unwrap()), lan_host());
+
+    // 4) Wrong ingress prefix dropped.
+    for bad_dst in [
+        Ipv6Addr::from_str("2409:8888:6666:4f20::100").unwrap(),
+        Ipv6Addr::from_str("2409:9999:0000:0005::100").unwrap(),
+    ] {
+        let bad = build_ipv6_udp(remote(), bad_dst, 9999, 80);
+        let mut bad_out = vec![0u8; bad.len() + XDP_PIPE_META_LEN];
+        let r = skel
+            .progs
+            .ingress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&bad),
+                data_out: Some(&mut bad_out),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.return_value, XDP_DROP);
+    }
+
+    // 5) Non-colliding VLAN host continues dynamic NAT6 unimpeded.
+    let benign = build_ipv6_udp(benign_other_vlan, remote(), 80, 9999);
+    let mut benign_out = vec![0u8; benign.len() + 8];
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&benign),
+            data_out: Some(&mut benign_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_PASS);
+    assert_eq!(packet_source(r.data.as_deref().unwrap()), benign_wan_npt);
+}
