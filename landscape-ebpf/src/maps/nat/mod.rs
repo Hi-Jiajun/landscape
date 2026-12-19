@@ -13,10 +13,14 @@ pub struct StaticNatMappingV6Item {
     pub l4_protocol: u8,
 }
 
-fn reconcile_raw_map<M: MapCore>(map: &M, desired: RawEbpfMapEntries) -> LdEbpfResult<()> {
+fn reconcile_raw_map<M: MapCore>(map: &M, desired: RawEbpfMapEntries) -> LdEbpfResult<bool> {
     let current = snapshot_raw_map(map)?;
     let diff = diff_raw_map(&current, &desired);
-    apply_raw_map_diff(map, diff)
+    if diff.is_empty() {
+        return Ok(false);
+    }
+    apply_raw_map_diff(map, diff)?;
+    Ok(true)
 }
 
 fn update_raw_entries<M: MapCore>(map: &M, entries: RawEbpfMapEntries) -> LdEbpfResult<()> {

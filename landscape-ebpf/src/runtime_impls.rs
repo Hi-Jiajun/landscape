@@ -76,6 +76,20 @@ impl EbpfNatDataplane {
     }
 }
 
+fn sync_static_nat6_with<R, I>(reconcile: R, invalidate_wan_cache: I)
+where
+    R: FnOnce() -> crate::bpf_error::LdEbpfResult<bool>,
+    I: FnOnce(),
+{
+    match reconcile() {
+        Ok(true) => invalidate_wan_cache(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!("reconcile static nat6 map error: {e:?}");
+        }
+    }
+}
+
 impl NatDataplane for EbpfNatDataplane {
     fn sync_static_nat4(
         &self,
@@ -90,10 +104,10 @@ impl NatDataplane for EbpfNatDataplane {
         &self,
         configs: &[landscape_common::config_service::static_nat::config6::RuntimeStaticNatMappingV6Config],
     ) {
-        if let Err(e) = maps::nat::reconcile_static_nat6_map(&self.rt.paths, configs) {
-            tracing::error!("reconcile static nat6 map error: {e:?}");
-        }
-        maps::route::cache::recreate_route_wan_cache_inner_map(&self.rt.paths);
+        sync_static_nat6_with(
+            || maps::nat::reconcile_static_nat6_map(&self.rt.paths, configs),
+            || maps::route::cache::recreate_route_wan_cache_inner_map(&self.rt.paths),
+        );
     }
 }
 
@@ -485,5 +499,42 @@ mod kernel_default_tests {
                 "1",
             ])
         );
+    }
+
+    #[test]
+    fn sync_static_nat6_only_invalidates_wan_cache_when_map_diff_is_non_empty() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let invalidations = AtomicUsize::new(0);
+
+        // No-op reconcile (Ok(false)) must NOT flush WAN_CACHE.
+        sync_static_nat6_with(
+            || Ok(false),
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // Error during reconcile must NOT flush WAN_CACHE.
+        let missing = crate::maps::LandscapeMapPath::from_root(std::path::Path::new(
+            "/nonexistent/landscape-static-nat6-test",
+        ));
+        sync_static_nat6_with(
+            || crate::maps::nat::reconcile_static_nat6_map(&missing, &[]),
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // Actual diff applied (Ok(true)) MUST flush WAN_CACHE exactly once.
+        sync_static_nat6_with(
+            || Ok(true),
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
     }
 }

@@ -8,7 +8,8 @@ use std::{
 use landscape_common::LANDSCAPE_DEFAULE_DHCP_V6_CLIENT_PORT;
 use landscape_common::concurrency::{spawn_task, task_label};
 use landscape_common::config_service::static_nat::config6::{
-    StaticNatMappingV6Config, StaticNatV6PortConfig, StaticNatV6Target,
+    RuntimeStaticNatMappingV6Config, StaticNatMappingV6Config, StaticNatV6PortConfig,
+    StaticNatV6Target,
 };
 use landscape_common::config_service::static_nat::error::StaticNatError;
 use landscape_common::database::store::{Change, ConfigStore};
@@ -31,6 +32,7 @@ pub struct StaticNat6MappingService {
     wan_iid: Arc<u64>,
     directory: Arc<LanDeviceDirectory>,
     dataplane: Arc<dyn NatDataplane>,
+    last_runtime_configs: Arc<std::sync::Mutex<Option<Vec<RuntimeStaticNatMappingV6Config>>>>,
     refresh_notify: Arc<Notify>,
     cancel: CancellationToken,
 }
@@ -47,6 +49,7 @@ impl StaticNat6MappingService {
             wan_iid,
             directory,
             dataplane,
+            last_runtime_configs: Arc::new(std::sync::Mutex::new(None)),
             refresh_notify: Arc::new(Notify::new()),
             cancel: CancellationToken::new(),
         };
@@ -141,8 +144,56 @@ impl StaticNat6MappingService {
                 }
             };
 
-        self.dataplane.sync_static_nat6(&configs);
+        sync_runtime_configs_if_changed(&self.last_runtime_configs, &*self.dataplane, configs);
     }
+}
+
+fn canonicalize_runtime_configs_v6(
+    mut configs: Vec<RuntimeStaticNatMappingV6Config>,
+) -> Vec<RuntimeStaticNatMappingV6Config> {
+    for config in &mut configs {
+        config.l4_protocols.sort_unstable();
+        config.l4_protocols.dedup();
+        if let StaticNatV6PortConfig::Ports { ports } = &mut config.port_config {
+            ports.sort_unstable();
+            ports.dedup();
+        }
+    }
+    fn port_key(cfg: &StaticNatV6PortConfig) -> (u8, &[u16]) {
+        match cfg {
+            StaticNatV6PortConfig::All => (0u8, &[]),
+            StaticNatV6PortConfig::Ports { ports } => (1u8, ports.as_slice()),
+        }
+    }
+    configs.sort_by(|a, b| {
+        a.lan_ipv6
+            .cmp(&b.lan_ipv6)
+            .then_with(|| a.l4_protocols.cmp(&b.l4_protocols))
+            .then_with(|| port_key(&a.port_config).cmp(&port_key(&b.port_config)))
+    });
+    configs.dedup();
+    configs
+}
+
+fn sync_runtime_configs_if_changed(
+    last_runtime_configs: &std::sync::Mutex<Option<Vec<RuntimeStaticNatMappingV6Config>>>,
+    dataplane: &dyn NatDataplane,
+    configs: Vec<RuntimeStaticNatMappingV6Config>,
+) -> bool {
+    let canonical = canonicalize_runtime_configs_v6(configs);
+    let changed = {
+        let mut last = last_runtime_configs.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&canonical) {
+            false
+        } else {
+            *last = Some(canonical.clone());
+            true
+        }
+    };
+    if changed {
+        dataplane.sync_static_nat6(&canonical);
+    }
+    changed
 }
 
 #[async_trait::async_trait]
@@ -187,12 +238,82 @@ fn default_static_mapping_v6_rules() -> Vec<StaticNatMappingV6Config> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use landscape_common::config_service::static_nat::config4::RuntimeStaticNatMappingV4Config;
+
     use super::*;
+
+    struct CountingNatDataplane {
+        v6_sync_calls: AtomicUsize,
+    }
+
+    impl CountingNatDataplane {
+        fn new() -> Self {
+            Self { v6_sync_calls: AtomicUsize::new(0) }
+        }
+
+        fn v6_sync_calls(&self) -> usize {
+            self.v6_sync_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl NatDataplane for CountingNatDataplane {
+        fn sync_static_nat4(&self, _configs: &[RuntimeStaticNatMappingV4Config]) {}
+
+        fn sync_static_nat6(&self, _configs: &[RuntimeStaticNatMappingV6Config]) {
+            self.v6_sync_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn default_dhcpv6_rule_targets_local_wan_iid() {
         let rules = default_static_mapping_v6_rules();
         assert_eq!(rules.len(), 1);
         assert!(matches!(rules[0].lan_target, Some(StaticNatV6Target::Local)));
+    }
+
+    #[test]
+    fn static_nat6_dedup_cache_skips_redundant_syncs_and_syncs_on_real_change() {
+        let cache = std::sync::Mutex::new(None);
+        let dp = CountingNatDataplane::new();
+
+        let cfg_a = RuntimeStaticNatMappingV6Config {
+            port_config: StaticNatV6PortConfig::Ports { ports: vec![546, 51820] },
+            lan_ipv6: "fd00:1234:5678:abc5::100".parse().unwrap(),
+            l4_protocols: vec![17, 6],
+        };
+        let cfg_b = RuntimeStaticNatMappingV6Config {
+            port_config: StaticNatV6PortConfig::All,
+            lan_ipv6: "::cafe".parse().unwrap(),
+            l4_protocols: vec![17],
+        };
+
+        // Initial sync commits baseline once.
+        assert!(sync_runtime_configs_if_changed(&cache, &dp, vec![cfg_a.clone(), cfg_b.clone()]));
+        assert_eq!(dp.v6_sync_calls(), 1);
+
+        // Repeating identical configs (even reordered or with reordered ports/protos)
+        // must trigger 0 additional dataplane syncs / 0 WAN_CACHE invalidations.
+        let cfg_a_reordered = RuntimeStaticNatMappingV6Config {
+            port_config: StaticNatV6PortConfig::Ports { ports: vec![51820, 546, 546] },
+            lan_ipv6: "fd00:1234:5678:abc5::100".parse().unwrap(),
+            l4_protocols: vec![6, 17, 6],
+        };
+        assert!(!sync_runtime_configs_if_changed(
+            &cache,
+            &dp,
+            vec![cfg_b.clone(), cfg_a_reordered]
+        ));
+        assert_eq!(dp.v6_sync_calls(), 1);
+
+        // Actual config mutation triggers exactly 1 new sync.
+        let cfg_c = RuntimeStaticNatMappingV6Config {
+            port_config: StaticNatV6PortConfig::Ports { ports: vec![443] },
+            lan_ipv6: "fd00:1234:5678:abc5::200".parse().unwrap(),
+            l4_protocols: vec![6],
+        };
+        assert!(sync_runtime_configs_if_changed(&cache, &dp, vec![cfg_a, cfg_b, cfg_c]));
+        assert_eq!(dp.v6_sync_calls(), 2);
     }
 }

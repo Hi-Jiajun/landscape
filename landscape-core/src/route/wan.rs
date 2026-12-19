@@ -715,7 +715,10 @@ impl IpRouteService {
             return;
         }
 
-        self.refresh_default_router().await;
+        let invalidated = self.refresh_default_router_inner().await;
+        if !invalidated {
+            self.dataplane.invalidate_wan_cache();
+        }
         for owner in removed_ipv4_owners {
             self.notify_wan_route_change(&owner, IpFamily::Ipv4, WanRouteEventKind::Removed);
         }

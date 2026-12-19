@@ -1880,3 +1880,38 @@ fn wan_cache_invalidates_on_route_removal_default_switch_and_unhealthy_blackhole
         );
     });
 }
+
+#[test]
+fn remove_all_wan_docker_invalidates_wan_cache_exactly_once() {
+    run_async_test(async {
+        let dataplane = std::sync::Arc::new(RecordingRouteDataplane::default());
+        let service = IpRouteService::new(dataplane.clone());
+
+        let docker_owner = RouteOwner::Netns("docker0".to_string());
+        let wan_owner = RouteOwner::Link(named_uuid("wan0"));
+
+        let mut docker_route = ipv4_wan_route("docker0", Ipv4Addr::new(172, 17, 0, 1));
+        docker_route.info.is_docker = true;
+        docker_route.info.default_route = false;
+
+        service
+            .insert_ipv4_wan_route(
+                &wan_owner,
+                ipv4_wan_route("wan0", Ipv4Addr::new(198, 51, 100, 1)),
+            )
+            .await;
+        service.insert_ipv4_wan_route(&docker_owner, docker_route).await;
+
+        let baseline = dataplane.wan_cache_invalidations();
+        service.remove_all_wan_docker().await;
+        assert_eq!(
+            dataplane.wan_cache_invalidations(),
+            baseline + 1,
+            "removing docker WAN routes without changing Flow 0 default must still invalidate WAN_CACHE once"
+        );
+
+        // Removing again when no docker routes remain must be a no-op (0 extra invalidations).
+        service.remove_all_wan_docker().await;
+        assert_eq!(dataplane.wan_cache_invalidations(), baseline + 1);
+    });
+}

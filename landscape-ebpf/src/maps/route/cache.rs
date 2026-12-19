@@ -240,6 +240,73 @@ pub fn recreate_route_conn_inner_map(paths: &LandscapeMapPath) {
     recreate_route_l4_verdict_inner_map_unlocked(paths);
 }
 
+/// Recreate every route verdict/connection cache inner map under a single lock
+/// pass (avoiding duplicate `L4_VERDICT_CACHE` allocations when resetting all
+/// caches via `/routing/reset_cache`).
+pub fn recreate_route_all_caches(paths: &LandscapeMapPath) {
+    let _guard = lock_route_cache_recreate();
+
+    if let Ok(rt4_cache_map) = libbpf_rs::MapHandle::from_pinned_path(&paths.rt4_cache_map) {
+        create_inner_map_generic_with_outer::<_, Route4CacheKey, Route4CacheValue>(
+            &rt4_cache_map,
+            "rt4_cache_lan".into(),
+            LAN_CACHE,
+        );
+        create_inner_map_generic_with_outer::<_, Route4CacheKey, Route4CacheValue>(
+            &rt4_cache_map,
+            "rt4_cache_wan".into(),
+            WAN_CACHE,
+        );
+    } else {
+        tracing::error!("open pinned rt4_cache_map failed, skip v4 cache reset");
+    }
+
+    if let Ok(rt6_cache_map) = libbpf_rs::MapHandle::from_pinned_path(&paths.rt6_cache_map) {
+        create_inner_map_generic_with_outer::<_, Route6CacheKey, Route6CacheValue>(
+            &rt6_cache_map,
+            "rt6_cache_lan".into(),
+            LAN_CACHE,
+        );
+        create_inner_map_generic_with_outer::<_, Route6CacheKey, Route6CacheValue>(
+            &rt6_cache_map,
+            "rt6_cache_wan".into(),
+            WAN_CACHE,
+        );
+    } else {
+        tracing::error!("open pinned rt6_cache_map failed, skip v6 cache reset");
+    }
+
+    if let Ok(rt4_conn_map) = libbpf_rs::MapHandle::from_pinned_path(&paths.rt4_conn_map) {
+        create_inner_map_generic_with_outer::<_, Route4ConnKey, RouteConnValue>(
+            &rt4_conn_map,
+            "rt4_conn_lru".into(),
+            CONN_PIN_CACHE,
+        );
+        create_inner_map_generic_with_outer::<_, Route4ConnKey, RouteConnValue>(
+            &rt4_conn_map,
+            "rt4_l4_verdict".into(),
+            L4_VERDICT_CACHE,
+        );
+    } else {
+        tracing::error!("open pinned rt4_conn_map failed, skip v4 conn cache reset");
+    }
+
+    if let Ok(rt6_conn_map) = libbpf_rs::MapHandle::from_pinned_path(&paths.rt6_conn_map) {
+        create_inner_map_generic_with_outer::<_, Route6ConnKey, RouteConnValue>(
+            &rt6_conn_map,
+            "rt6_conn_lru".into(),
+            CONN_PIN_CACHE,
+        );
+        create_inner_map_generic_with_outer::<_, Route6ConnKey, RouteConnValue>(
+            &rt6_conn_map,
+            "rt6_l4_verdict".into(),
+            L4_VERDICT_CACHE,
+        );
+    } else {
+        tracing::error!("open pinned rt6_conn_map failed, skip v6 conn cache reset");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -43,7 +43,7 @@ pub fn build_static_nat6_entries(configs: &[RuntimeStaticNatMappingV6Config]) ->
 pub fn reconcile_static_nat6_entries(
     paths: &LandscapeMapPath,
     desired: RawEbpfMapEntries,
-) -> LdEbpfResult<()> {
+) -> LdEbpfResult<bool> {
     let static_nat_mappings = libbpf_rs::MapHandle::from_pinned_path(&paths.nat6_static_map)?;
     reconcile_raw_map(&static_nat_mappings, desired)
 }
@@ -51,7 +51,7 @@ pub fn reconcile_static_nat6_entries(
 pub fn reconcile_static_nat6_map(
     paths: &LandscapeMapPath,
     configs: &[RuntimeStaticNatMappingV6Config],
-) -> LdEbpfResult<()> {
+) -> LdEbpfResult<bool> {
     reconcile_static_nat6_entries(paths, build_static_nat6_entries(configs))
 }
 
