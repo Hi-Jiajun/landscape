@@ -322,7 +322,12 @@ static __always_inline bool xdp_exceeds_target_mtu(struct xdp_md *ctx, u32 targe
     if (target_ifindex == 0) return false;
     u32 mtu_len = 0;
     long ret = bpf_check_mtu(ctx, target_ifindex, &mtu_len, 0, 0);
-    return ret == BPF_MTU_CHK_RET_FRAG_NEEDED;
+    if (ret < 0 || mtu_len == 0) return false;
+    void *data = ctx_data(ctx);
+    void *data_end = ctx_data_end(ctx);
+    if (data + sizeof(struct ethhdr) > data_end) return false;
+    u64 l3_len = (u64)(long)data_end - (u64)(long)data - sizeof(struct ethhdr);
+    return l3_len > (u64)mtu_len;
 }
 
 static __always_inline int xdp_route4_send_to_target(struct xdp_md *ctx,

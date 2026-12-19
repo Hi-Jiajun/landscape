@@ -851,4 +851,68 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     assert_eq!(ret, RET_UNSPEC, "cached flow must still fall back to kernel PMTU for 1500B packet");
     assert_eq!(out, pkt_1500);
     assert_eq!(forwarded, 0);
+
+    // 802.1Q VLAN WAN subinterface (hard_header_len = 18, MTU = 1492):
+    // 1493B..1496B untagged LAN frames MUST still fall back instead of slipping
+    // past bpf_check_mtu's (dev->mtu + hard_header_len = 1510) check.
+    let vlan_name = format!("{}.105", veth.host());
+    let vlan_add = std::process::Command::new("ip")
+        .args(["link", "add", "link", veth.host(), "name", &vlan_name, "type", "vlan", "id", "105"])
+        .output()
+        .expect("create vlan subinterface");
+    assert!(
+        vlan_add.status.success(),
+        "failed to add VLAN subinterface: {}",
+        String::from_utf8_lossy(&vlan_add.stderr)
+    );
+    let vlan_mtu = std::process::Command::new("ip")
+        .args(["link", "set", "dev", &vlan_name, "mtu", "1492"])
+        .output()
+        .expect("set vlan mtu");
+    assert!(
+        vlan_mtu.status.success(),
+        "failed to set VLAN MTU 1492: {}",
+        String::from_utf8_lossy(&vlan_mtu.stderr)
+    );
+    let vlan_ifindex = nix::net::if_::if_nametoindex(vlan_name.as_str()).expect("vlan ifindex");
+
+    load_skel!("tc-lan-pmtu-vlan-1492", skel_vlan);
+    create_route4_cache_inner_map(&skel_vlan.maps.rt4_cache_map, LAN_CACHE);
+    seed_flow_rule_under(&skel_vlan, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
+    seed_wan_slots(&skel_vlan, 5, vlan_ifindex, false, Some(target_mac));
+    insert_ip_mac_v4(&skel_vlan.maps.ip_mac_v4, wan_gateway(), gw_mac, gw_dev, vlan_ifindex);
+
+    for l3_len in [1493usize, 1496, 1500] {
+        let pkt = build_udp_l3(l3_len);
+        let (ret, out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt, &mut lan_ctx());
+        assert_eq!(
+            ret, RET_UNSPEC,
+            "VLAN WAN (hard_header_len=18, MTU=1492) must fall back {l3_len}B IPv4 packet"
+        );
+        assert_eq!(out, pkt);
+        assert_eq!(forwarded, 0);
+    }
+
+    let pkt_1492 = build_udp_l3(1492);
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_vlan, &pkt_1492, &mut lan_ctx());
+    assert_eq!(ret, RET_REDIRECT, "VLAN WAN must fast-path 1492B IPv4 packet");
+    assert_eq!(forwarded, 1);
+
+    // Raw L3 ingress (current_l3_offset == 0, e.g. TUN/WireGuard): 1493B..1500B
+    // L3-only frames must ALSO fall back rather than comparing L3 len against
+    // (dev->mtu + 14).
+    load_skel!("tc-lan-pmtu-raw-l3", skel_raw, 0);
+    create_route4_cache_inner_map(&skel_raw.maps.rt4_cache_map, LAN_CACHE);
+    seed_flow_rule_under(&skel_raw, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
+    seed_wan_slots(&skel_raw, 5, wan_ifindex, false, None);
+
+    let raw_1493 = &build_udp_l3(1493)[14..];
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1493, &mut lan_ctx());
+    assert_eq!(ret, RET_UNSPEC, "raw L3 ingress 1493B packet must fall back for 1492B WAN");
+    assert_eq!(forwarded, 0);
+
+    let raw_1492 = &build_udp_l3(1492)[14..];
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel_raw, raw_1492, &mut lan_ctx());
+    assert_eq!(ret, RET_REDIRECT, "raw L3 ingress 1492B packet must fast-path redirect");
+    assert_eq!(forwarded, 1);
 }

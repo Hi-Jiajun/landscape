@@ -479,7 +479,8 @@ static __always_inline int route6_send_to_target_info(struct __sk_buff *skb, u32
         return TC_ACT_UNSPEC;
     }
 
-    if (!target_info->is_docker && tc_exceeds_target_mtu(skb, target_info->ifindex)) {
+    if (!target_info->is_docker &&
+        tc_exceeds_target_mtu(skb, current_l3_offset, target_info->ifindex)) {
         return TC_ACT_UNSPEC;
     }
 
@@ -583,7 +584,7 @@ static __always_inline int route6_redirect_by_cached_target(struct __sk_buff *sk
         return TC_ACT_UNSPEC;
     }
 
-    if (!target->is_docker && tc_exceeds_target_mtu(skb, target->ifindex)) {
+    if (!target->is_docker && tc_exceeds_target_mtu(skb, current_l3_offset, target->ifindex)) {
         return TC_ACT_UNSPEC;
     }
 
@@ -651,7 +652,7 @@ static __always_inline int route6_search_cache_in_lan(struct __sk_buff *skb,
             struct wan_ip_info_value *wan_ip_info =
                 bpf_map_lookup_elem(&wan_ip_binding, &wan_search_key);
             if (wan_ip_info != NULL) {
-                if (tc_exceeds_target_mtu(skb, target->ifindex)) {
+                if (tc_exceeds_target_mtu(skb, current_l3_offset, target->ifindex)) {
                     return TC_ACT_UNSPEC;
                 }
                 bool target_has_mac = target->has_mac;
