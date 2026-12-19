@@ -43,6 +43,10 @@ static __always_inline int tc_route4_pick_wan_in_lan(struct __sk_buff *skb, u32 
     bool mac_stored = true;
 
     if (target_info->ifindex != skb->ingress_ifindex) {
+        if (!target_info->is_docker && tc_exceeds_target_mtu(skb, target_info->ifindex)) {
+            return TC_ACT_UNSPEC;
+        }
+
         if (current_l3_offset == 0 && target_info->has_mac) {
             if (prepend_dummy_mac(skb) != 0) {
                 ld_from_lan_log("add dummy_mac fail");
@@ -108,6 +112,10 @@ static __always_inline int tc_route6_pick_wan_in_lan(struct __sk_buff *skb, u32 
     bool mac_stored = true;
 
     if (target_info->ifindex != skb->ingress_ifindex) {
+        if (!target_info->is_docker && tc_exceeds_target_mtu(skb, target_info->ifindex)) {
+            return TC_ACT_UNSPEC;
+        }
+
         if (current_l3_offset == 0 && target_info->has_mac) {
             if (prepend_dummy_mac_v6(skb) != 0) {
                 ld_from_lan_log("add dummy_mac fail");

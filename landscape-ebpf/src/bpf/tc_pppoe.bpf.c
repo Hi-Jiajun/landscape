@@ -39,7 +39,7 @@ const volatile struct pppoe_egress_tmpl pppoe_tmpl = {};
 extern int bpf_skb_pppoe_encap(struct __sk_buff *skb, __be16 sid, __u64 flags) __ksym;
 
 #define PPPOE_INNER_MTU 1492U
-#define PPPOE_MAX_INNER_ETH_LEN (14U + PPPOE_INNER_MTU)
+const volatile u16 pppoe_mtu = PPPOE_INNER_MTU;
 
 static __always_inline int tc_pppoe_inner_l4_proto(struct __sk_buff *skb, bool is_v6,
                                                    __u8 *l4_proto, __u32 *l4_off) {
@@ -101,7 +101,11 @@ static __always_inline int tc_pppoe_inner_l4_proto(struct __sk_buff *skb, bool i
 // family flag (the chain root already forked on the L3 protocol), and
 // the hop slot likewise comes from the entry.
 static __always_inline int tc_pppoe_encap(struct __sk_buff *skb, bool is_v6) {
-    if (skb->gso_segs <= 1 && skb->len > PPPOE_MAX_INNER_ETH_LEN) return TC_ACT_SHOT;
+    __u32 eff_mtu = pppoe_mtu ? (__u32)pppoe_mtu : PPPOE_INNER_MTU;
+    if (eff_mtu > PPPOE_INNER_MTU) eff_mtu = PPPOE_INNER_MTU;
+    __u32 max_inner_eth_len = (__u32)sizeof(struct ethhdr) + eff_mtu;
+
+    if (skb->gso_segs <= 1 && skb->len > max_inner_eth_len) return TC_ACT_SHOT;
 
     __u8 l4_proto = 0;
     __u32 l4_off = 0;
@@ -110,13 +114,13 @@ static __always_inline int tc_pppoe_encap(struct __sk_buff *skb, bool is_v6) {
     // TCP GSO requires flags == 0 so skb_decrease_gso_size() shrinks gso_size by 8B.
     // Non-TCP GSO (SKB_GSO_UDP_L4) requires BPF_F_ADJ_ROOM_FIXED_GSO (otherwise -ENOTSUPP),
     // which keeps gso_size unchanged; reject superpackets whose per-segment size would
-    // exceed the 1492B PPPoE inner MTU after adding the 8B PPPoE header.
+    // exceed the configured PPPoE inner MTU after adding the 8B PPPoE header.
     if (skb->gso_segs > 1 && l4_proto != IPPROTO_TCP) {
         __u32 l4_hdr_len = (l4_proto == IPPROTO_UDP) ? (__u32)sizeof(struct udphdr) : 0U;
-        if (l4_off > PPPOE_MAX_INNER_ETH_LEN || l4_hdr_len > PPPOE_MAX_INNER_ETH_LEN - l4_off)
+        if (l4_off > max_inner_eth_len || l4_hdr_len > max_inner_eth_len - l4_off)
             return TC_ACT_SHOT;
         __u32 seg_hdr_len = l4_off + l4_hdr_len;
-        if (skb->gso_size == 0 || skb->gso_size > PPPOE_MAX_INNER_ETH_LEN - seg_hdr_len)
+        if (skb->gso_size == 0 || skb->gso_size > max_inner_eth_len - seg_hdr_len)
             return TC_ACT_SHOT;
     }
 

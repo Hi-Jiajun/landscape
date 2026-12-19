@@ -482,6 +482,10 @@ static __always_inline int route4_send_to_target_info(struct __sk_buff *skb, u32
         return TC_ACT_UNSPEC;
     }
 
+    if (!target_info->is_docker && tc_exceeds_target_mtu(skb, target_info->ifindex)) {
+        return TC_ACT_UNSPEC;
+    }
+
     // stamp cb like pick_wan: tc_wan_egress_route enters the target link's
     // chain through these flags; without them the skb carries stale cb from
     // recycled sk_buffs and dies at the WAN egress root tail call.
@@ -580,6 +584,10 @@ static __always_inline int route4_redirect_by_cached_target(struct __sk_buff *sk
         return TC_ACT_UNSPEC;
     }
 
+    if (!target->is_docker && tc_exceeds_target_mtu(skb, target->ifindex)) {
+        return TC_ACT_UNSPEC;
+    }
+
     // stamp cb like pick_wan: tc_wan_egress_route enters the target link's
     // chain through these flags; without them the skb carries stale cb from
     // recycled sk_buffs and dies at the WAN egress root tail call.
@@ -643,6 +651,9 @@ static __always_inline int route4_search_cache_in_lan(struct __sk_buff *skb,
             struct wan_ip_info_value *wan_ip_info =
                 bpf_map_lookup_elem(&wan_ip_binding, &wan_search_key);
             if (wan_ip_info != NULL) {
+                if (tc_exceeds_target_mtu(skb, target->ifindex)) {
+                    return TC_ACT_UNSPEC;
+                }
                 bool target_has_mac = target->has_mac;
                 tc_cb_mark_forwarded(skb, target->link_chain_id);
 

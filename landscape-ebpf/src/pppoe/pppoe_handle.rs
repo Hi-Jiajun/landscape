@@ -59,11 +59,11 @@ pub fn create_pppoe_handle(
     dp: Arc<WanLinkDataplane>,
     ifindex: u32,
     tmpl: PppoeEgressTmpl,
-    _mtu: u16,
+    mtu: u16,
 ) -> LdEbpfResult<PppoeHandle> {
     let session_id = u16::from_be(tmpl.session_id);
 
-    let tc = attach_tc_pppoe(&dp, tmpl)?;
+    let tc = attach_tc_pppoe(&dp, tmpl, mtu)?;
     let xdp = crate::stages::pppoe::init_xdp_pppoe(&dp, session_id)?;
     dp.attach().acquire_pppoe_skb_fallback(
         ifindex,
@@ -84,6 +84,7 @@ pub fn create_pppoe_handle(
 fn attach_tc_pppoe(
     dp: &Arc<WanLinkDataplane>,
     tmpl: PppoeEgressTmpl,
+    mtu: u16,
 ) -> LdEbpfResult<TcPppoeStage> {
     let paths = dp.backbone().paths();
 
@@ -91,7 +92,9 @@ fn attach_tc_pppoe(
     let (backing, obj) = OwnedOpenObject::new();
     let mut open_skel = crate::bpf_ctx!(builder.open(obj), "open tc_pppoe skeleton")?;
 
-    open_skel.maps.rodata_data.as_deref_mut().unwrap().pppoe_tmpl = tmpl;
+    let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+    rodata.pppoe_tmpl = tmpl;
+    rodata.pppoe_mtu = if mtu == 0 { 1492 } else { mtu.min(1492) };
 
     pin_and_reuse_map(
         &mut open_skel.maps.tc_pipe_exits_wan_ingress,

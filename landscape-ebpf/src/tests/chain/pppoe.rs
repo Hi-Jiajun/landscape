@@ -203,3 +203,152 @@ fn pppoe_session_id_is_set_in_rodata() {
         })
         .expect("tc_pppoe_wan_egress_v4 test_run");
 }
+
+fn build_ipv4_udp_l3_len(l3_len: usize) -> Vec<u8> {
+    let payload_len = l3_len - 20 - 8;
+    let payload = vec![0x42u8; payload_len];
+    let builder = PacketBuilder::ethernet2(
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+    )
+    .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+    .udp(12345, 443);
+    let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut pkt, &payload).unwrap();
+    assert_eq!(pkt.len(), 14 + l3_len);
+    pkt
+}
+
+fn build_ipv6_udp_l3_len(l3_len: usize) -> Vec<u8> {
+    let payload_len = l3_len - 40 - 8;
+    let payload = vec![0x42u8; payload_len];
+    let builder = PacketBuilder::ethernet2(
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+    )
+    .ipv6(
+        [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        64,
+    )
+    .udp(12345, 443);
+    let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut pkt, &payload).unwrap();
+    assert_eq!(pkt.len(), 14 + l3_len);
+    pkt
+}
+
+#[test]
+fn pppoe_egress_enforces_default_1492_mtu_fail_closed() {
+    const TC_ACT_UNSPEC: i32 = -1;
+    const TC_ACT_SHOT: i32 = 2;
+
+    let builder = crate::skel::tc_pppoe::TcPppoeSkelBuilder::default();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open = builder.open(&mut open_object).unwrap();
+    open.maps.rodata_data.as_deref_mut().unwrap().pppoe_tmpl = default_tmpl(SESSION_ID);
+    let skel = open.load().unwrap();
+
+    // IPv4: 1492B L3 encapsulates cleanly; 1493B and 1500B fail-closed with TC_ACT_SHOT.
+    let v4_ok = build_ipv4_udp_l3_len(1492);
+    let mut out_ok = vec![0u8; v4_ok.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&v4_ok),
+            data_out: Some(&mut out_ok),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_UNSPEC);
+    assert_eq!(&out_ok[12..14], &[0x88, 0x64]);
+
+    for oversized in [1493usize, 1500] {
+        let pkt = build_ipv4_udp_l3_len(oversized);
+        let mut out = vec![0u8; pkt.len() + 8];
+        let r = skel
+            .progs
+            .tc_pppoe_wan_egress_v4
+            .test_run(ProgramInput {
+                data_in: Some(&pkt),
+                data_out: Some(&mut out),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            r.return_value as i32, TC_ACT_SHOT,
+            "oversized IPv4 {oversized}B single packet must fail-closed at PPPoE stage"
+        );
+    }
+
+    // IPv6: 1492B L3 encapsulates cleanly; 1493B fails closed.
+    let v6_ok = build_ipv6_udp_l3_len(1492);
+    let mut out6_ok = vec![0u8; v6_ok.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v6
+        .test_run(ProgramInput {
+            data_in: Some(&v6_ok),
+            data_out: Some(&mut out6_ok),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_UNSPEC);
+    assert_eq!(&out6_ok[12..14], &[0x88, 0x64]);
+
+    let v6_over = build_ipv6_udp_l3_len(1493);
+    let mut out6_over = vec![0u8; v6_over.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v6
+        .test_run(ProgramInput {
+            data_in: Some(&v6_over),
+            data_out: Some(&mut out6_over),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_SHOT);
+}
+
+#[test]
+fn pppoe_egress_honors_custom_rodata_pppoe_mtu() {
+    const TC_ACT_UNSPEC: i32 = -1;
+    const TC_ACT_SHOT: i32 = 2;
+
+    let builder = crate::skel::tc_pppoe::TcPppoeSkelBuilder::default();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open = builder.open(&mut open_object).unwrap();
+    {
+        let rodata = open.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.pppoe_tmpl = default_tmpl(SESSION_ID);
+        rodata.pppoe_mtu = 1480;
+    }
+    let skel = open.load().unwrap();
+
+    let ok_pkt = build_ipv4_udp_l3_len(1480);
+    let mut ok_out = vec![0u8; ok_pkt.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&ok_pkt),
+            data_out: Some(&mut ok_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_UNSPEC);
+
+    let over_pkt = build_ipv4_udp_l3_len(1481);
+    let mut over_out = vec![0u8; over_pkt.len() + 8];
+    let r = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&over_pkt),
+            data_out: Some(&mut over_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, TC_ACT_SHOT);
+}

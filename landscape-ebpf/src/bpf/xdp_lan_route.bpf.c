@@ -318,10 +318,18 @@ xdp_route4_pick_wan_target(struct xdp_md *ctx, struct route4_context *context, u
     return bpf_map_lookup_elem(&rt4_slot_map, &slot_key);
 }
 
+static __always_inline bool xdp_exceeds_target_mtu(struct xdp_md *ctx, u32 target_ifindex) {
+    if (target_ifindex == 0) return false;
+    u32 mtu_len = 0;
+    long ret = bpf_check_mtu(ctx, target_ifindex, &mtu_len, 0, 0);
+    return ret == BPF_MTU_CHK_RET_FRAG_NEEDED;
+}
+
 static __always_inline int xdp_route4_send_to_target(struct xdp_md *ctx,
                                                      const struct route4_target_info *info,
                                                      const u32 flow_id) {
     if (info->ifindex == ctx->ingress_ifindex) return 0;
+    if (!info->is_docker && xdp_exceeds_target_mtu(ctx, info->ifindex)) return XDP_PASS;
 
     if (info->has_mac) {
         struct mac_value_v4 *mac_val = bpf_map_lookup_elem(&ip_mac_v4, &info->gate_addr);
@@ -491,6 +499,7 @@ static __always_inline int xdp_route6_send_to_target(struct xdp_md *ctx,
     if (info->ifindex == ctx->ingress_ifindex) {
         return 0;
     }
+    if (!info->is_docker && xdp_exceeds_target_mtu(ctx, info->ifindex)) return XDP_PASS;
 
     if (info->has_mac) {
         struct mac_value_v6 *mac_val = bpf_map_lookup_elem(&ip_mac_v6, &info->gate_addr);
@@ -750,6 +759,9 @@ xdp_route4_search_cache_in_lan(struct xdp_md *ctx, struct route4_context *contex
                 xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
                 return XDP_PASS;
             }
+            if (xdp_exceeds_target_mtu(ctx, target->ifindex)) {
+                return XDP_PASS;
+            }
             struct wan_ip_info_key wan_key = {.ifindex = target->ifindex,
                                               .l3_protocol = LANDSCAPE_IPV4_TYPE};
             struct wan_ip_info_value *wan_info = bpf_map_lookup_elem(&wan_ip_binding, &wan_key);
@@ -800,6 +812,9 @@ xdp_route4_search_cache_in_lan(struct xdp_md *ctx, struct route4_context *contex
             if (target->ifindex != 0) {
                 if (target->is_docker) {
                     xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
+                    return XDP_PASS;
+                }
+                if (xdp_exceeds_target_mtu(ctx, target->ifindex)) {
                     return XDP_PASS;
                 }
                 if (target->has_mac) {
@@ -890,6 +905,9 @@ xdp_route6_search_cache_in_lan(struct xdp_md *ctx, struct route6_context *contex
                 xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
                 return XDP_PASS;
             }
+            if (xdp_exceeds_target_mtu(ctx, target->ifindex)) {
+                return XDP_PASS;
+            }
             // bpf_printk("[wan_cache_r] v6 HIT src=%pI6c dst=%pI6c ifindex=%u has_mac=%u",
             //            &context->saddr, &context->daddr, target->ifindex, target->has_mac);
             struct wan_ip_info_key wan_key = {.ifindex = target->ifindex,
@@ -946,6 +964,9 @@ xdp_route6_search_cache_in_lan(struct xdp_md *ctx, struct route6_context *contex
             if (target->ifindex != 0) {
                 if (target->is_docker) {
                     xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
+                    return XDP_PASS;
+                }
+                if (xdp_exceeds_target_mtu(ctx, target->ifindex)) {
                     return XDP_PASS;
                 }
                 if (target->has_mac) {
