@@ -343,7 +343,8 @@ static __always_inline int xdp_ipv6_ingress_prefix_check_and_replace(
             __be64 expected_wan_prefix =
                 (local_client_prefix & wan_ro_npt_mask) | (wan_ro_prefix6.q & ~wan_ro_npt_mask);
             if (dst_prefix != expected_wan_prefix) return -1;
-        } else if ((dst_prefix & ~wan_ro_npt_mask) != (wan_ro_prefix6.q & ~wan_ro_npt_mask)) {
+        } else if (dst_prefix != local_client_prefix ||
+                   (dst_prefix & ~wan_ro_npt_mask) != (wan_ro_prefix6.q & ~wan_ro_npt_mask)) {
             return -1;
         }
 

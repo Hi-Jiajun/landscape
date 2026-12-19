@@ -977,4 +977,115 @@ mod tests {
         };
         assert_eq!(Ipv6Addr::from(ipv6.source), benign_wan_npt);
     }
+
+    #[test]
+    fn static_nat6_zero_prefix_blocks_cross_id_byte_squatting_and_slash48_ct_collision() {
+        // 1) Zero-prefix (::cafe) static rule under /60 WAN 2409:8888:6666:4f20::/60:
+        //    even a ULA host whose low nibble differs from wan_ro_prefix6's nibble
+        //    (e.g. nibble 0x1 when wan_ro_prefix6 ends in 0x0, targeting PD GUA
+        //    2409:8888:6666:4f21::cafe) must be rejected instead of squatting that CT slot.
+        let mut builder = TcNat6SkelBuilder::default();
+        let pin_root = crate::tests::isolated_pin_root("nat-v6-zero-prefix-anti-squat");
+        builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+        let mut open_object = MaybeUninit::uninit();
+        let mut open_skel = builder.open(&mut open_object).unwrap();
+        let pd_base = Ipv6Addr::from_str("2409:8888:6666:4f20::").unwrap();
+        {
+            let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+            rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(pd_base));
+            rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(60);
+        }
+        let skel = open_skel.load().unwrap();
+
+        add_static_nat6_mapping(
+            &skel.maps.nat6_static_map,
+            vec![StaticNatMappingV6Item { port: 53, lan_ip: local_target(), l4_protocol: 17 }],
+        );
+
+        let mut ctx = TestSkb { ifindex: IFINDEX, ..Default::default() };
+        for attacker in [
+            Ipv6Addr::from_str("fd00:dead:beef:1110::cafe").unwrap(),
+            Ipv6Addr::from_str("fd00:dead:beef:1111::cafe").unwrap(),
+        ] {
+            let pkt = build_ipv6_udp(attacker, remote(), 53, 9999);
+            let mut out = vec![0u8; pkt.len()];
+            let r = skel
+                .progs
+                .tc_nat_wan_egress_v6
+                .test_run(ProgramInput {
+                    data_in: Some(&pkt),
+                    context_in: Some(ctx.as_mut_bytes()),
+                    data_out: Some(&mut out),
+                    ..Default::default()
+                })
+                .expect("zero-prefix squat egress failed");
+            assert_eq!(
+                r.return_value as i32, TC_ACT_SHOT,
+                "ULA attacker {attacker} must not squat zero-prefix static NAT6 slot"
+            );
+        }
+
+        // Legitimate PD GUA host 2409:8888:6666:4f21::cafe still passes ingress & egress.
+        let pd_gua = Ipv6Addr::from_str("2409:8888:6666:4f21::cafe").unwrap();
+        let in_pkt = build_ipv6_udp(remote(), pd_gua, 9999, 53);
+        let mut in_out = vec![0u8; in_pkt.len()];
+        let r = skel
+            .progs
+            .tc_nat_wan_ingress_v6
+            .test_run(ProgramInput {
+                data_in: Some(&in_pkt),
+                context_in: Some(ctx.as_mut_bytes()),
+                data_out: Some(&mut in_out),
+                ..Default::default()
+            })
+            .expect("pd gua ingress failed");
+        assert_eq!(r.return_value as i32, 0);
+
+        // 2) /48 WAN prefix: two pass-through GUAs differing in byte 6 (0x01 vs 0x02)
+        //    but sharing byte 7 (0x05) share nat6_timer_key.id_byte. Ingress for 0205
+        //    must NOT hit 0105's CT.
+        let mut b48 = TcNat6SkelBuilder::default();
+        let pin48 = crate::tests::isolated_pin_root("nat-v6-slash48-ct-isolation");
+        b48.object_builder_mut().pin_root_path(&pin48).unwrap();
+        let mut oo48 = MaybeUninit::uninit();
+        let mut os48 = b48.open(&mut oo48).unwrap();
+        let wan48 = Ipv6Addr::from_str("2409:8888:6666::").unwrap();
+        {
+            let rodata = os48.maps.rodata_data.as_deref_mut().unwrap();
+            rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(wan48));
+            rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(48);
+        }
+        let skel48 = os48.load().unwrap();
+
+        let host_0105 = Ipv6Addr::from_str("2409:8888:6666:0105::cafe").unwrap();
+        let host_0205 = Ipv6Addr::from_str("2409:8888:6666:0205::cafe").unwrap();
+        add_ct6_entry(
+            &skel48.maps.nat6_timer_map,
+            17,
+            LOCAL_CLIENT_SUFFIX,
+            53,
+            0x05,
+            host_0105.octets()[..8].try_into().unwrap(),
+            remote(),
+            9999,
+            false,
+        );
+
+        let pkt_0205 = build_ipv6_udp(remote(), host_0205, 9999, 53);
+        let mut out_0205 = vec![0u8; pkt_0205.len()];
+        let r = skel48
+            .progs
+            .tc_nat_wan_ingress_v6
+            .test_run(ProgramInput {
+                data_in: Some(&pkt_0205),
+                context_in: Some(ctx.as_mut_bytes()),
+                data_out: Some(&mut out_0205),
+                ..Default::default()
+            })
+            .expect("slash48 mismatch ingress failed");
+        assert_eq!(
+            r.return_value as i32, TC_ACT_SHOT,
+            "/48 ingress to 0205::cafe must not hit 0105::cafe pass-through CT"
+        );
+    }
 }

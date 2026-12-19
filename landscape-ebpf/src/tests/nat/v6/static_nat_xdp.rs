@@ -578,3 +578,92 @@ fn xdp_static_nat6_blocks_cross_subnet_nibble_collision_and_prefix_mismatch() {
     assert_eq!(r.return_value, XDP_PASS);
     assert_eq!(packet_source(r.data.as_deref().unwrap()), benign_wan_npt);
 }
+
+#[test]
+fn xdp_static_nat6_zero_prefix_blocks_cross_id_byte_squatting_and_slash48_mismatch() {
+    const XDP_DROP: u32 = 1;
+
+    let mut builder = XdpNat6SkelBuilder::default();
+    let pin_root = crate::tests::isolated_pin_root("nat-v6-xdp-zero-prefix-anti-squat");
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open_skel = builder.open(&mut open_object).unwrap();
+    let pd_base = Ipv6Addr::from_str("2409:8888:6666:4f20::").unwrap();
+    {
+        let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(pd_base));
+        rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(60);
+        rodata.current_ifindex = IFINDEX;
+    }
+    let skel = open_skel.load().unwrap();
+
+    crate::maps::nat::add_static_nat6_mapping(
+        &skel.maps.nat6_static_map,
+        vec![StaticNatMappingV6Item { port: 53, lan_ip: local_target(), l4_protocol: 17 }],
+    );
+
+    for attacker in [
+        Ipv6Addr::from_str("fd00:dead:beef:1110::cafe").unwrap(),
+        Ipv6Addr::from_str("fd00:dead:beef:1111::cafe").unwrap(),
+    ] {
+        let squat = build_ipv6_udp(attacker, remote(), 53, 9999);
+        let mut out = vec![0u8; squat.len() + 8];
+        let r = skel
+            .progs
+            .egress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&squat),
+                data_out: Some(&mut out),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.return_value, XDP_DROP);
+    }
+
+    // /48 pass-through CT must reject byte-6 mismatch sharing byte-7 id_byte.
+    let mut b48 = XdpNat6SkelBuilder::default();
+    let pin48 = crate::tests::isolated_pin_root("nat-v6-xdp-slash48-ct");
+    b48.object_builder_mut().pin_root_path(&pin48).unwrap();
+    let mut oo48 = MaybeUninit::uninit();
+    let mut os48 = b48.open(&mut oo48).unwrap();
+    let wan48 = Ipv6Addr::from_str("2409:8888:6666::").unwrap();
+    {
+        let rodata = os48.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(wan48));
+        rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(48);
+        rodata.current_ifindex = IFINDEX;
+    }
+    let skel48 = os48.load().unwrap();
+    crate::maps::nat::add_static_nat6_mapping(
+        &skel48.maps.nat6_static_map,
+        vec![StaticNatMappingV6Item { port: 53, lan_ip: local_target(), l4_protocol: 17 }],
+    );
+
+    let host_0105 = Ipv6Addr::from_str("2409:8888:6666:0105::cafe").unwrap();
+    let host_0205 = Ipv6Addr::from_str("2409:8888:6666:0205::cafe").unwrap();
+    let eg_0105 = build_ipv6_udp(host_0105, remote(), 53, 9999);
+    let mut eg_out = vec![0u8; eg_0105.len() + 8];
+    let r = skel48
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&eg_0105),
+            data_out: Some(&mut eg_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_PASS);
+
+    let in_0205 = build_ipv6_udp(remote(), host_0205, 9999, 53);
+    let mut in_out = vec![0u8; in_0205.len() + XDP_PIPE_META_LEN];
+    let r = skel48
+        .progs
+        .ingress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&in_0205),
+            data_out: Some(&mut in_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_DROP);
+}

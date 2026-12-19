@@ -389,7 +389,8 @@ static __always_inline int ipv6_ingress_prefix_check_and_replace(
             if (dst_prefix != expected_wan_prefix) {
                 return TC_ACT_SHOT;
             }
-        } else if ((dst_prefix & ~wan_ro_npt_mask) != (wan_ro_prefix6.q & ~wan_ro_npt_mask)) {
+        } else if (dst_prefix != local_client_prefix ||
+                   (dst_prefix & ~wan_ro_npt_mask) != (wan_ro_prefix6.q & ~wan_ro_npt_mask)) {
             return TC_ACT_SHOT;
         }
 

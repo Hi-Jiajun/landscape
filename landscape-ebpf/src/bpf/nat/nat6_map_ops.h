@@ -63,14 +63,14 @@ nat6_eval_egress_static_entry(const struct static_nat6_mapping_value *value,
             return NAT6_EGRESS_STATIC_MATCH;
         }
         /*
-         * Reject LAN hosts whose NPTv6 key id_byte aliases the router-local
-         * static slot, preventing pre-CT squatting of the static service.
+         * A zero-prefix static rule matches every subnet under
+         * `wan_prefix & ~npt_mask` on ingress (router-local and delegated PD
+         * GUAs). Any non-WAN-prefix host with the same (proto, port, suffix)
+         * would NPTv6-translate into `wan_prefix & ~npt_mask` regardless of
+         * its low subnet nibble and could squat the static slot before a CT is
+         * created; reject all non-matching prefixes unconditionally.
          */
-        u8 wan_id_byte = ((u8)(wan_prefix >> 56)) & npt_id_mask;
-        if (src_id_byte == wan_id_byte) {
-            return NAT6_EGRESS_STATIC_CONFLICT;
-        }
-        return NAT6_EGRESS_STATIC_MISS;
+        return NAT6_EGRESS_STATIC_CONFLICT;
     }
 
     if (nat6_prefix_exact_equal(value->lan_prefix, src_addr)) {
