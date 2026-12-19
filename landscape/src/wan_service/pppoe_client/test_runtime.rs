@@ -1009,6 +1009,20 @@ async fn carrier_recovery_watcher_exits_deterministically_on_drop_and_cancel() {
         .await
         .expect("watcher task must exit promptly when stop_token is cancelled")
         .expect("watcher task must not panic");
+
+    // 3) Dropping CarrierRecoveryWatcher directly closes the watch channel sender
+    //    promptly (tearing down watcher task + netlink connection).
+    let stop3 = CancellationToken::new();
+    let watcher3 = spawn_carrier_recovery_watcher(1, "lo".into(), &stop3);
+    let mut rx3 = watcher3.clone_receiver();
+    drop(watcher3);
+    let changed_res = tokio::time::timeout(Duration::from_secs(2), rx3.changed())
+        .await
+        .expect("watch channel must close promptly when CarrierRecoveryWatcher drops");
+    assert!(
+        changed_res.is_err(),
+        "watcher sender must be dropped after CarrierRecoveryWatcher drop"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -160,8 +160,8 @@ impl Drop for AbortOnDrop {
 /// error, external future cancellation, or panic.
 pub(crate) struct CarrierRecoveryWatcher {
     rx: watch::Receiver<u64>,
-    _cancel_guard: tokio_util::sync::DropGuard,
-    task: tokio::task::JoinHandle<()>,
+    cancel_guard: Option<tokio_util::sync::DropGuard>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CarrierRecoveryWatcher {
@@ -171,24 +171,29 @@ impl CarrierRecoveryWatcher {
 
     #[cfg(test)]
     pub(crate) fn into_drop_guard_and_task(
-        self,
+        mut self,
     ) -> (tokio_util::sync::DropGuard, tokio::task::JoinHandle<()>) {
-        // Prevent Drop from aborting `task` directly so tests can verify
-        // cooperative cancellation via DropGuard alone.
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: we take ownership of each field once and never drop `this`.
-        unsafe {
-            let _rx = std::ptr::read(&this.rx);
-            let guard = std::ptr::read(&this._cancel_guard);
-            let task = std::ptr::read(&this.task);
-            (guard, task)
-        }
+        // Take ownership of both fields so Drop does not abort `task` directly,
+        // letting tests verify cooperative cancellation via DropGuard alone.
+        let guard = self.cancel_guard.take().expect("cancel_guard present");
+        let task = self.task.take().expect("watcher task present");
+        (guard, task)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_receiver(&self) -> watch::Receiver<u64> {
+        self.rx.clone()
     }
 }
 
 impl Drop for CarrierRecoveryWatcher {
     fn drop(&mut self) {
-        self.task.abort();
+        // Cancel child token first, then abort the watcher task so both cooperative
+        // exit and immediate future drop clean up the netlink connection deterministically.
+        drop(self.cancel_guard.take());
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -260,7 +265,11 @@ pub(crate) fn spawn_carrier_recovery_watcher(
             }
         }
     });
-    CarrierRecoveryWatcher { rx, _cancel_guard: cancel_guard, task }
+    CarrierRecoveryWatcher {
+        rx,
+        cancel_guard: Some(cancel_guard),
+        task: Some(task),
+    }
 }
 
 async fn shutdown_session(
