@@ -120,6 +120,7 @@ pub(crate) fn recreate_route_lan_cache_inner_map_with_outer_maps<T, U>(
     T: MapCore,
     U: MapCore,
 {
+    let _guard = lock_route_cache_recreate();
     recreate_route_lan_cache_inner_map_impl(rt4_cache_map, rt6_cache_map);
 }
 

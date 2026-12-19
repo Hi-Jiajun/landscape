@@ -1815,32 +1815,68 @@ fn wan_cache_invalidates_on_route_removal_default_switch_and_unhealthy_blackhole
         assert_eq!(dataplane.wan_cache_invalidations(), baseline);
 
         // Non-default WAN2 flips Healthy -> Unhealthy (silent blackhole without Flow 0 change):
-        // must flush WAN_CACHE so stale return-path entries pinned to WAN2 are cleared.
+        // must flush WAN_CACHE exactly once so stale return-path entries pinned to WAN2 are cleared.
         service.update_link_health(health_info(wan2_id, WanLinkHealthState::Unhealthy)).await;
         let after_wan2_unhealthy = dataplane.wan_cache_invalidations();
-        assert!(
-            after_wan2_unhealthy > baseline,
-            "secondary WAN unhealthy transition must invalidate WAN_CACHE"
+        assert_eq!(
+            after_wan2_unhealthy,
+            baseline + 1,
+            "secondary WAN unhealthy transition must invalidate WAN_CACHE exactly once"
         );
 
         // Repeated Unhealthy update for the same link must not churn WAN_CACHE.
         service.update_link_health(health_info(wan2_id, WanLinkHealthState::Unhealthy)).await;
         assert_eq!(dataplane.wan_cache_invalidations(), after_wan2_unhealthy);
 
-        // Removing a WAN IPv6 route invalidates WAN_CACHE.
+        // Replacing secondary WAN2 route (e.g. reconnect with new ifindex/chain_id without
+        // prior removal) must flush stale WAN_CACHE pins exactly once, while a no-op re-insert
+        // must not churn WAN_CACHE.
+        let wan2_v4_reconnected = WanRouteTarget::link(
+            9,
+            RouteTargetInfo::new_gateway_v4(
+                21,
+                "enp1s0.101",
+                None,
+                Ipv4Addr::new(203, 0, 113, 11),
+                Ipv4Addr::new(203, 0, 113, 1),
+                false,
+            ),
+        );
+        service.insert_ipv4_link_route(wan2_id, wan2_v4_reconnected.clone()).await;
+        let after_wan2_replace = dataplane.wan_cache_invalidations();
+        assert_eq!(
+            after_wan2_replace,
+            after_wan2_unhealthy + 1,
+            "replacing secondary WAN IPv4 route must invalidate WAN_CACHE once"
+        );
+        service.insert_ipv4_link_route(wan2_id, wan2_v4_reconnected).await;
+        assert_eq!(dataplane.wan_cache_invalidations(), after_wan2_replace);
+
+        // Removing a WAN IPv6 route invalidates WAN_CACHE once (no double flush).
         service.remove_ipv6_link_route(wan2_id).await;
         let after_v6_remove = dataplane.wan_cache_invalidations();
-        assert!(
-            after_v6_remove > after_wan2_unhealthy,
-            "removing WAN IPv6 route must invalidate WAN_CACHE"
+        assert_eq!(
+            after_v6_remove,
+            after_wan2_replace + 1,
+            "removing WAN IPv6 route must invalidate WAN_CACHE exactly once"
         );
 
-        // Removing a WAN IPv4 route also invalidates WAN_CACHE.
+        // Removing a WAN IPv4 route also invalidates WAN_CACHE once.
         service.remove_ipv4_link_route(wan2_id).await;
         let after_v4_remove = dataplane.wan_cache_invalidations();
-        assert!(
-            after_v4_remove > after_v6_remove,
-            "removing WAN IPv4 route must invalidate WAN_CACHE"
+        assert_eq!(
+            after_v4_remove,
+            after_v6_remove + 1,
+            "removing WAN IPv4 route must invalidate WAN_CACHE exactly once"
+        );
+
+        // Primary WAN1 flipping Unhealthy triggers Flow 0 change and must still flush
+        // WAN_CACHE at most once (no double invalidation from refresh_default_router + health).
+        service.update_link_health(health_info(wan1_id, WanLinkHealthState::Unhealthy)).await;
+        assert_eq!(
+            dataplane.wan_cache_invalidations(),
+            after_v4_remove + 1,
+            "primary WAN unhealthy failover must invalidate WAN_CACHE exactly once"
         );
     });
 }
