@@ -215,17 +215,7 @@ static __always_inline void xdp_route4_set_cache_in_wan(struct xdp_md *ctx,
         .remote_addr = context->saddr,
     };
 
-    u32 key = LAN_CACHE;
-    void *lan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
-    if (lan_cache) {
-        if (bpf_map_lookup_elem(lan_cache, &cache_key) != NULL) {
-            // bpf_printk("[wan_cache_w] v4 SKIP already in lan_cache local=%pI4 remote=%pI4",
-            //            &cache_key.local_addr, &cache_key.remote_addr);
-            return;
-        }
-    }
-
-    key = WAN_CACHE;
+    u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
     if (wan_cache) {
         struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &cache_key);
@@ -257,17 +247,7 @@ static __always_inline void xdp_route6_set_cache_in_wan(struct xdp_md *ctx,
     __builtin_memcpy(cache_key.local_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(cache_key.remote_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
 
-    u32 key = LAN_CACHE;
-    void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (lan_cache) {
-        if (bpf_map_lookup_elem(lan_cache, &cache_key) != NULL) {
-            // bpf_printk("[wan_cache_w] v6 SKIP already in lan_cache local=%pI6c remote=%pI6c",
-            //            &cache_key.local_addr, &cache_key.remote_addr);
-            return;
-        }
-    }
-
-    key = WAN_CACHE;
+    u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
     if (wan_cache) {
         struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &cache_key);

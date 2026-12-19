@@ -744,28 +744,10 @@ static __always_inline int route6_set_cache_in_wan(const struct route6_context *
     struct route6_cache_key search_key = {0};
     struct route6_cache_value *target = NULL;
 
-    u32 key = LAN_CACHE;
     __builtin_memcpy(search_key.local_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(search_key.remote_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
 
-    void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (lan_cache != NULL) {
-        target = bpf_map_lookup_elem(lan_cache, &search_key);
-        if (target) {
-            // if (context->l3_protocol == LANDSCAPE_IPV4_TYPE) {
-            //     ld_from_wan_log("Already cached %pI4 -> %pI4",
-            //     search_key.local_addr.in6_u.u6_addr8,
-            //                 search_key.remote_addr.in6_u.u6_addr8);
-            // } else {
-            //     ld_from_wan_log("Already cached %pI6 -> %pI6",
-            //     search_key.local_addr.in6_u.u6_addr8,
-            //                 search_key.remote_addr.in6_u.u6_addr8);
-            // }
-            return TC_ACT_OK;
-        }
-    }
-
-    key = WAN_CACHE;
+    u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
     if (wan_cache) {
         target = bpf_map_lookup_elem(wan_cache, &search_key);

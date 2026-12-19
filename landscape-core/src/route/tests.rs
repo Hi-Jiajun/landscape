@@ -913,6 +913,7 @@ struct RecordingRouteDataplane {
     wan_slots_v4: std::sync::Mutex<HashMap<FlowId, Vec<(WanRouteTarget, u32)>>>,
     wan_slots_v6: std::sync::Mutex<HashMap<FlowId, Vec<(WanRouteTarget, u32)>>>,
     lan_cache_invalidations: std::sync::atomic::AtomicUsize,
+    wan_cache_invalidations: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingRouteDataplane {
@@ -946,6 +947,10 @@ impl RecordingRouteDataplane {
 
     fn lan_cache_invalidations(&self) -> usize {
         self.lan_cache_invalidations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn wan_cache_invalidations(&self) -> usize {
+        self.wan_cache_invalidations.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -993,6 +998,10 @@ impl landscape_common::sys_service::route_service::dataplane::RouteTableDataplan
 
     fn invalidate_lan_cache(&self) {
         self.lan_cache_invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn invalidate_wan_cache(&self) {
+        self.wan_cache_invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1749,5 +1758,89 @@ fn sync_and_clear_flow_wan_targets_propagate_balance_mode() {
         service.clear_flow_wan_targets(5);
         let modes = dataplane.flow_modes();
         assert_eq!(modes.last(), Some(&(5, FlowBalanceMode::DstIp)));
+    });
+}
+
+#[test]
+fn wan_cache_invalidates_on_route_removal_default_switch_and_unhealthy_blackhole() {
+    run_async_test(async {
+        let dataplane = std::sync::Arc::new(RecordingRouteDataplane::default());
+        let service = IpRouteService::new(dataplane.clone());
+
+        let wan1_id = named_uuid("enp1s0.105");
+        let wan2_id = named_uuid("enp1s0.101");
+
+        let wan1_v4 = WanRouteTarget::link(
+            2,
+            RouteTargetInfo::new_gateway_v4(
+                10,
+                "enp1s0.105",
+                None,
+                Ipv4Addr::new(198, 51, 100, 10),
+                Ipv4Addr::new(198, 51, 100, 1),
+                true,
+            ),
+        );
+        let wan2_v4 = WanRouteTarget::link(
+            3,
+            RouteTargetInfo::new_gateway_v4(
+                11,
+                "enp1s0.101",
+                None,
+                Ipv4Addr::new(203, 0, 113, 10),
+                Ipv4Addr::new(203, 0, 113, 1),
+                false,
+            ),
+        );
+        let wan2_v6 = WanRouteTarget::link(
+            3,
+            RouteTargetInfo::new_gateway_v6(
+                11,
+                "enp1s0.101",
+                None,
+                Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1),
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+                false,
+            ),
+        );
+
+        service.insert_ipv4_link_route(wan1_id, wan1_v4).await;
+        service.insert_ipv4_link_route(wan2_id, wan2_v4).await;
+        service.insert_ipv6_link_route(wan2_id, wan2_v6).await;
+
+        // Unknown -> Healthy transitions do not spuriously flush WAN_CACHE.
+        let baseline = dataplane.wan_cache_invalidations();
+        service.update_link_health(health_info(wan1_id, WanLinkHealthState::Healthy)).await;
+        service.update_link_health(health_info(wan2_id, WanLinkHealthState::Healthy)).await;
+        assert_eq!(dataplane.wan_cache_invalidations(), baseline);
+
+        // Non-default WAN2 flips Healthy -> Unhealthy (silent blackhole without Flow 0 change):
+        // must flush WAN_CACHE so stale return-path entries pinned to WAN2 are cleared.
+        service.update_link_health(health_info(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        let after_wan2_unhealthy = dataplane.wan_cache_invalidations();
+        assert!(
+            after_wan2_unhealthy > baseline,
+            "secondary WAN unhealthy transition must invalidate WAN_CACHE"
+        );
+
+        // Repeated Unhealthy update for the same link must not churn WAN_CACHE.
+        service.update_link_health(health_info(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        assert_eq!(dataplane.wan_cache_invalidations(), after_wan2_unhealthy);
+
+        // Removing a WAN IPv6 route invalidates WAN_CACHE.
+        service.remove_ipv6_link_route(wan2_id).await;
+        let after_v6_remove = dataplane.wan_cache_invalidations();
+        assert!(
+            after_v6_remove > after_wan2_unhealthy,
+            "removing WAN IPv6 route must invalidate WAN_CACHE"
+        );
+
+        // Removing a WAN IPv4 route also invalidates WAN_CACHE.
+        service.remove_ipv4_link_route(wan2_id).await;
+        let after_v4_remove = dataplane.wan_cache_invalidations();
+        assert!(
+            after_v4_remove > after_v6_remove,
+            "removing WAN IPv4 route must invalidate WAN_CACHE"
+        );
     });
 }

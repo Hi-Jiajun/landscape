@@ -55,6 +55,11 @@ pub trait RouteTableDataplane: Send + Sync {
     /// Recreate the LAN verdict-cache inner maps (invalidate all cached
     /// verdicts).
     fn invalidate_lan_cache(&self);
+
+    /// Recreate the WAN static-ingress reverse-path cache inner maps
+    /// (`WAN_CACHE`, slot 0) so stale WAN pins are cleared after WAN route
+    /// removal, link health failover, or static NAT updates.
+    fn invalidate_wan_cache(&self) {}
 }
 
 /// No-op implementation for tests.
@@ -83,4 +88,6 @@ impl RouteTableDataplane for NoopRouteTableDataplane {
     }
 
     fn invalidate_lan_cache(&self) {}
+
+    fn invalidate_wan_cache(&self) {}
 }

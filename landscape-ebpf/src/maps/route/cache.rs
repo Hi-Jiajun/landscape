@@ -1,5 +1,6 @@
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
+use std::sync::Mutex;
 
 use libbpf_rs::{MapCore, MapFlags, MapHandle, MapType, libbpf_sys};
 use zerocopy::IntoBytes;
@@ -21,6 +22,15 @@ pub(crate) const CONN_PIN_CACHE: u32 = 0;
 pub(crate) const L4_VERDICT_CACHE: u32 = 1;
 
 const DNS_MATCH_MAX_ENTRIES: u32 = 65536;
+
+/// Serializes concurrent outer-map inner slot replacements so simultaneous
+/// HTTP cache resets, WAN failover events, and static NAT updates cannot
+/// interleave v4/v6 swaps or allocate duplicate temporary LRU maps at once.
+static ROUTE_CACHE_RECREATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_route_cache_recreate() -> std::sync::MutexGuard<'static, ()> {
+    ROUTE_CACHE_RECREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub(crate) fn create_inner_map_generic_with_outer<T, K, V>(
     outer_map: &T,
@@ -113,8 +123,44 @@ pub(crate) fn recreate_route_lan_cache_inner_map_with_outer_maps<T, U>(
     recreate_route_lan_cache_inner_map_impl(rt4_cache_map, rt6_cache_map);
 }
 
-/// 修改了 静态 NAT 需要清理
+fn recreate_route_wan_cache_inner_map_impl<T, U>(rt4_cache_map: &T, rt6_cache_map: &U)
+where
+    T: MapCore,
+    U: MapCore,
+{
+    create_inner_map_generic_with_outer::<_, Route4CacheKey, Route4CacheValue>(
+        rt4_cache_map,
+        "rt4_cache_wan".into(),
+        WAN_CACHE,
+    );
+    create_inner_map_generic_with_outer::<_, Route6CacheKey, Route6CacheValue>(
+        rt6_cache_map,
+        "rt6_cache_wan".into(),
+        WAN_CACHE,
+    );
+}
+
+#[cfg_attr(not(all(test, feature = "test-support")), allow(dead_code))]
+pub(crate) fn recreate_route_wan_cache_inner_map_with_outer_maps<T, U>(
+    rt4_cache_map: &T,
+    rt6_cache_map: &U,
+) where
+    T: MapCore,
+    U: MapCore,
+{
+    let _guard = lock_route_cache_recreate();
+    recreate_route_wan_cache_inner_map_impl(rt4_cache_map, rt6_cache_map);
+}
+
+/// Recreate the 2-tuple WAN return-path cache inner maps (`WAN_CACHE`, slot 0)
+/// for both IPv4 and IPv6.
+///
+/// Called on static NAT updates, WAN route removal/failover, WAN link unhealthy
+/// transitions, and explicit manual cache resets. The outer `ARRAY_OF_MAPS`
+/// atomically swaps the inner map fd under kernel RCU and drops the userspace
+/// `MapHandle` fd immediately after `update()`, preventing fd leaks.
 pub fn recreate_route_wan_cache_inner_map(paths: &LandscapeMapPath) {
+    let _guard = lock_route_cache_recreate();
     create_inner_map_generic::<_, Route4CacheKey, Route4CacheValue>(
         &paths.rt4_cache_map,
         "rt4_cache_wan".into(),
@@ -127,11 +173,25 @@ pub fn recreate_route_wan_cache_inner_map(paths: &LandscapeMapPath) {
     );
 }
 
+fn recreate_route_l4_verdict_inner_map_unlocked(paths: &LandscapeMapPath) {
+    create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
+        &paths.rt4_conn_map,
+        "rt4_l4_verdict".into(),
+        L4_VERDICT_CACHE,
+    );
+    create_inner_map_generic::<_, Route6ConnKey, RouteConnValue>(
+        &paths.rt6_conn_map,
+        "rt6_l4_verdict".into(),
+        L4_VERDICT_CACHE,
+    );
+}
+
 /// Recreate the 2-tuple LAN verdict cache and the L4-port-isolated DstIp 5-tuple
 /// verdict cache (`L4_VERDICT_CACHE`, slot 1), while preserving `CONN_PIN_CACHE`
 /// (slot 0) so in-flight `FiveTuple` connections remain pinned across WAN weight
 /// or failback changes.
 pub fn recreate_route_lan_cache_inner_map(paths: &LandscapeMapPath) {
+    let _guard = lock_route_cache_recreate();
     let rt4_cache_map = match libbpf_rs::MapHandle::from_pinned_path(&paths.rt4_cache_map) {
         Ok(map) => map,
         Err(e) => {
@@ -148,22 +208,14 @@ pub fn recreate_route_lan_cache_inner_map(paths: &LandscapeMapPath) {
     };
 
     recreate_route_lan_cache_inner_map_impl(&rt4_cache_map, &rt6_cache_map);
-    recreate_route_l4_verdict_inner_map(paths);
+    recreate_route_l4_verdict_inner_map_unlocked(paths);
 }
 
 /// Recreate the `L4_VERDICT_CACHE` (slot 1) inner maps for `skip_2tuple_cache`
 /// `DstIp` flows without touching `CONN_PIN_CACHE` (slot 0).
 pub fn recreate_route_l4_verdict_inner_map(paths: &LandscapeMapPath) {
-    create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
-        &paths.rt4_conn_map,
-        "rt4_l4_verdict".into(),
-        L4_VERDICT_CACHE,
-    );
-    create_inner_map_generic::<_, Route6ConnKey, RouteConnValue>(
-        &paths.rt6_conn_map,
-        "rt6_l4_verdict".into(),
-        L4_VERDICT_CACHE,
-    );
+    let _guard = lock_route_cache_recreate();
+    recreate_route_l4_verdict_inner_map_unlocked(paths);
 }
 
 /// Recreate both 5-tuple inner maps (`CONN_PIN_CACHE` slot 0 and
@@ -173,6 +225,7 @@ pub fn recreate_route_l4_verdict_inner_map(paths: &LandscapeMapPath) {
 /// manual cache reset), NEVER on WAN target/weight changes or failbacks so
 /// in-flight `FiveTuple` connections remain pinned to their healthy WAN.
 pub fn recreate_route_conn_inner_map(paths: &LandscapeMapPath) {
+    let _guard = lock_route_cache_recreate();
     create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
         &paths.rt4_conn_map,
         "rt4_conn_lru".into(),
@@ -183,5 +236,25 @@ pub fn recreate_route_conn_inner_map(paths: &LandscapeMapPath) {
         "rt6_conn_lru".into(),
         CONN_PIN_CACHE,
     );
-    recreate_route_l4_verdict_inner_map(paths);
+    recreate_route_l4_verdict_inner_map_unlocked(paths);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recreate_route_wan_cache_handles_missing_pins_concurrently_without_deadlock() {
+        let missing = LandscapeMapPath::from_root(Path::new("/nonexistent/landscape-bpf-pin-test"));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let paths = missing.clone();
+                s.spawn(move || {
+                    recreate_route_wan_cache_inner_map(&paths);
+                    recreate_route_lan_cache_inner_map(&paths);
+                    recreate_route_conn_inner_map(&paths);
+                });
+            }
+        });
+    }
 }

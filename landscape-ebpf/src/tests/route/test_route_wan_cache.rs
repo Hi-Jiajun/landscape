@@ -6,10 +6,12 @@ use libbpf_rs::{
 };
 use zerocopy::IntoBytes;
 
+use crate::maps::route::cache::recreate_route_wan_cache_inner_map_with_outer_maps;
 use crate::tests::{
     TestSkb,
     helper::map::{
-        WAN_CACHE, WAN_IFINDEX, create_route6_cache_inner_map, local_addr, lookup_rt6_cache_value,
+        LAN_CACHE, WAN_CACHE, WAN_IFINDEX, create_route4_cache_inner_map,
+        create_route6_cache_inner_map, local_addr, lookup_rt6_cache_value, put_rt6_cache_value,
         remote_addr,
     },
     isolated_pin_root,
@@ -55,4 +57,53 @@ fn v6_set_cache_in_wan_writes_reverse_key() {
             .is_none(),
         "forward-direction WAN cache entry should not exist"
     );
+}
+
+#[test]
+fn recreate_route_wan_cache_clears_wan_slot_without_touching_lan_slot() {
+    let mut builder = TestRouteSkelBuilder::default();
+    let pin_root = isolated_pin_root("route-helper-wan-cache-reset");
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+
+    let mut open_object = MaybeUninit::uninit();
+    let open = builder.open(&mut open_object).unwrap();
+    let skel = open.load().unwrap();
+
+    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, WAN_CACHE);
+    create_route6_cache_inner_map(&skel.maps.rt6_cache_map, WAN_CACHE);
+    create_route6_cache_inner_map(&skel.maps.rt6_cache_map, LAN_CACHE);
+
+    put_rt6_cache_value(
+        &skel.maps.rt6_cache_map,
+        WAN_CACHE,
+        local_addr(),
+        remote_addr(),
+        WAN_IFINDEX,
+        true,
+        0,
+    );
+    put_rt6_cache_value(
+        &skel.maps.rt6_cache_map,
+        LAN_CACHE,
+        local_addr(),
+        remote_addr(),
+        WAN_IFINDEX + 1,
+        true,
+        0,
+    );
+
+    recreate_route_wan_cache_inner_map_with_outer_maps(
+        &skel.maps.rt4_cache_map,
+        &skel.maps.rt6_cache_map,
+    );
+
+    assert!(
+        lookup_rt6_cache_value(&skel.maps.rt6_cache_map, WAN_CACHE, local_addr(), remote_addr())
+            .is_none(),
+        "WAN_CACHE must be empty after inner-map recreation"
+    );
+    let preserved_lan =
+        lookup_rt6_cache_value(&skel.maps.rt6_cache_map, LAN_CACHE, local_addr(), remote_addr())
+            .expect("LAN_CACHE must remain intact when recreating WAN_CACHE");
+    assert_eq!(preserved_lan.ifindex, WAN_IFINDEX + 1);
 }

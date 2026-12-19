@@ -651,9 +651,11 @@ fn wan6_ingress_existing_wan_cache_entry_xdp_flag_refreshed() {
 }
 
 #[test]
-fn wan6_ingress_reverse_entry_in_lan_cache_blocks_wan_write() {
-    // set_cache_in_wan checks the LAN cache first: if the reverse entry is
-    // already there, the wan cache write is skipped entirely.
+fn wan6_ingress_reverse_entry_in_lan_cache_still_populates_wan_cache() {
+    // Even when LAN_CACHE already holds a 2-tuple entry for the same
+    // (lan_client, public_src) pair (e.g. Flow 5 ECMP + static NATv6
+    // bidirectional peers), static-NAT WAN ingress MUST still populate
+    // WAN_CACHE so replies return via the ingress WAN.
     load_skel!("tc-wan6-lancache", skel);
     create_route6_cache_inner_map(&skel.maps.rt6_cache_map, WAN_CACHE);
     create_route6_cache_inner_map(&skel.maps.rt6_cache_map, LAN_CACHE);
@@ -671,9 +673,14 @@ fn wan6_ingress_reverse_entry_in_lan_cache_blocks_wan_write() {
     let (ret, _out) = run_wan6_ingress(&skel, &reply_pkt(), &mut wan_ctx(INGRESS_STATIC_MARK));
 
     assert_eq!(ret, RET_REDIRECT);
-    assert!(
+    let wan_cache =
         lookup_rt6_cache_value(&skel.maps.rt6_cache_map, WAN_CACHE, lan_client(), public_src())
-            .is_none(),
-        "lan-cache hit must suppress the wan cache write"
-    );
+            .expect("lan-cache hit must not suppress the wan return-path cache write");
+    assert_eq!(wan_cache.ifindex, LOOPBACK_IFINDEX);
+    assert_eq!(wan_cache.has_mac, 1);
+
+    let lan_cache =
+        lookup_rt6_cache_value(&skel.maps.rt6_cache_map, LAN_CACHE, lan_client(), public_src())
+            .expect("existing lan-cache entry must remain untouched");
+    assert_eq!(lan_cache.ifindex, TARGET_IFINDEX);
 }

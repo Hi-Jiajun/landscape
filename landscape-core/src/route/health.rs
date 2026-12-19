@@ -71,7 +71,13 @@ impl IpRouteService {
             (from != to).then_some(WanLinkHealthEvent { link_id: info.link_id, from, to, info })
         };
         if let Some(event) = flip {
+            let became_unhealthy = event.to == WanLinkHealthState::Unhealthy;
             self.refresh_default_router().await;
+            if became_unhealthy {
+                // Clear stale WAN_CACHE pins even when Flow 0 primary did not
+                // flip (e.g. non-primary WAN2 silent blackhole without PPPoE drop).
+                self.dataplane.invalidate_wan_cache();
+            }
             let _ = self.health_events.send(event);
         }
     }

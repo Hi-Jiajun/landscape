@@ -481,6 +481,7 @@ impl IpRouteService {
             let _ = self.health_events.send(event);
         }
         if had_removed {
+            self.dataplane.invalidate_wan_cache();
             self.notify_wan_route_change(owner, IpFamily::Ipv4, WanRouteEventKind::Removed);
         }
     }
@@ -490,6 +491,7 @@ impl IpRouteService {
         let had_removed = removed.is_some();
         self.apply_removed_ipv6_wan_route(owner, removed).await;
         if had_removed {
+            self.dataplane.invalidate_wan_cache();
             self.notify_wan_route_change(owner, IpFamily::Ipv6, WanRouteEventKind::Removed);
         }
     }
@@ -569,6 +571,7 @@ impl IpRouteService {
 
         if v4_changed || v6_changed {
             self.dataplane.invalidate_lan_cache();
+            self.dataplane.invalidate_wan_cache();
         }
         drop(sync);
 

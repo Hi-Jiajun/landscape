@@ -405,9 +405,12 @@ fn wan_ingress_raw_l3_frame_prepends_mac_and_redirects() {
 }
 
 #[test]
-fn wan_ingress_reverse_entry_in_lan_cache_blocks_wan_write() {
-    // set_cache_in_wan checks the LAN cache first: if the reverse entry is
-    // already there, the wan cache write is skipped entirely.
+fn wan_ingress_reverse_entry_in_lan_cache_still_populates_wan_cache() {
+    // Even when LAN_CACHE already holds a 2-tuple entry for the same
+    // (lan_client, public_src) pair (e.g. an ECMP outbound connection to the
+    // same peer), static-NAT WAN ingress MUST still populate WAN_CACHE so
+    // inbound replies return via the ingress WAN instead of leaking onto an
+    // asymmetric egress WAN.
     load_skel!("tc-wan-in-flow-lancache", skel);
     create_route4_cache_inner_map(&skel.maps.rt4_cache_map, WAN_CACHE);
     create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
@@ -434,11 +437,16 @@ fn wan_ingress_reverse_entry_in_lan_cache_blocks_wan_write() {
     let (ret, _out) = run_wan_ingress(&skel, &reply_pkt(), &mut wan_ctx(INGRESS_STATIC_MARK));
 
     assert_eq!(ret, RET_REDIRECT);
-    assert!(
+    let wan_cache =
         lookup_rt4_cache_value(&skel.maps.rt4_cache_map, WAN_CACHE, lan_client(), public_src())
-            .is_none(),
-        "lan-cache hit must suppress the wan cache write"
-    );
+            .expect("lan-cache hit must not suppress the wan return-path cache write");
+    assert_eq!(wan_cache.ifindex, LOOPBACK_IFINDEX);
+    assert_eq!(wan_cache.has_mac, 1);
+
+    let lan_cache =
+        lookup_rt4_cache_value(&skel.maps.rt4_cache_map, LAN_CACHE, lan_client(), public_src())
+            .expect("existing lan-cache entry must remain untouched");
+    assert_eq!(lan_cache.ifindex, TARGET_IFINDEX);
 }
 
 #[test]

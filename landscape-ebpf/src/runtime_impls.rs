@@ -83,6 +83,7 @@ impl NatDataplane for EbpfNatDataplane {
     ) {
         // The NAT4 stage reload re-seeds the napt maps from the repository.
         self.rt.notify_static_nat4();
+        maps::route::cache::recreate_route_wan_cache_inner_map(&self.rt.paths);
     }
 
     fn sync_static_nat6(
@@ -92,6 +93,7 @@ impl NatDataplane for EbpfNatDataplane {
         if let Err(e) = maps::nat::reconcile_static_nat6_map(&self.rt.paths, configs) {
             tracing::error!("reconcile static nat6 map error: {e:?}");
         }
+        maps::route::cache::recreate_route_wan_cache_inner_map(&self.rt.paths);
     }
 }
 
@@ -311,6 +313,10 @@ impl RouteTableDataplane for EbpfRouteTableDataplane {
 
     fn invalidate_lan_cache(&self) {
         maps::route::cache::recreate_route_lan_cache_inner_map(&self.rt.paths);
+    }
+
+    fn invalidate_wan_cache(&self) {
+        maps::route::cache::recreate_route_wan_cache_inner_map(&self.rt.paths);
     }
 }
 
