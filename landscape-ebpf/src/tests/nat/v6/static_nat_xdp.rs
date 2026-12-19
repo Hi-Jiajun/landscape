@@ -365,17 +365,22 @@ fn xdp_nat6_non_initial_fragments_skip_l4_csum_and_preserve_mac_and_flow_label()
                       frag_id: u32,
                       frag_offset_units: u16,
                       more_fragments: bool,
+                      with_hbh: bool,
                       payload: &[u8]| {
-        let mut pkt = Vec::with_capacity(14 + 40 + 8 + payload.len());
+        let ext_len = if with_hbh { 16 } else { 8 };
+        let mut pkt = Vec::with_capacity(14 + 40 + ext_len + payload.len());
         pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
         pkt.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         pkt.extend_from_slice(&[0x86, 0xDD]);
         pkt.extend_from_slice(&[0x62, 0x8A, 0xBC, 0xDE]); // TC + non-zero Flow Label
-        pkt.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-        pkt.push(44);
+        pkt.extend_from_slice(&((ext_len + payload.len()) as u16).to_be_bytes());
+        pkt.push(if with_hbh { 0 } else { 44 });
         pkt.push(64);
         pkt.extend_from_slice(&src.octets());
         pkt.extend_from_slice(&dst.octets());
+        if with_hbh {
+            pkt.extend_from_slice(&[44, 0, 1, 4, 0, 0, 0, 0]); // Hop-by-Hop -> Fragment
+        }
         pkt.push(next_hdr);
         pkt.push(0);
         pkt.extend_from_slice(
@@ -386,83 +391,154 @@ fn xdp_nat6_non_initial_fragments_skip_l4_csum_and_preserve_mac_and_flow_label()
         pkt
     };
 
-    // UDP first fragment + non-initial fragment on egress, then ingress.
-    let mut udp_first = Vec::with_capacity(24);
-    udp_first.extend_from_slice(&12345u16.to_be_bytes());
-    udp_first.extend_from_slice(&9999u16.to_be_bytes());
-    udp_first.extend_from_slice(&(8u16 + 64u16).to_be_bytes());
-    udp_first.extend_from_slice(&0x1234u16.to_be_bytes());
-    udp_first.extend_from_slice(&[0x5Au8; 16]);
+    let rfc1624_prefix_swap_csum = |old_csum: u16, old_p: [u8; 8], new_p: [u8; 8]| -> u16 {
+        let mut sum: u32 = u32::from(!old_csum);
+        for i in (0..8).step_by(2) {
+            let old_w = u16::from_be_bytes([old_p[i], old_p[i + 1]]);
+            let new_w = u16::from_be_bytes([new_p[i], new_p[i + 1]]);
+            sum += u32::from(!old_w) + u32::from(new_w);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    };
+
+    let build_first_l4 = |proto: u8, sport: u16, dport: u16| -> (Vec<u8>, usize) {
+        match proto {
+            17 => {
+                let mut l4 = Vec::with_capacity(24);
+                l4.extend_from_slice(&sport.to_be_bytes());
+                l4.extend_from_slice(&dport.to_be_bytes());
+                l4.extend_from_slice(&(8u16 + 64u16).to_be_bytes());
+                l4.extend_from_slice(&0x1234u16.to_be_bytes());
+                l4.extend_from_slice(&[0x5Au8; 16]);
+                (l4, 6)
+            }
+            6 => {
+                let mut l4 = vec![0u8; 28];
+                l4[0..2].copy_from_slice(&sport.to_be_bytes());
+                l4[2..4].copy_from_slice(&dport.to_be_bytes());
+                l4[12] = 0x50;
+                l4[13] = 0x02; // SYN
+                l4[14..16].copy_from_slice(&65535u16.to_be_bytes());
+                l4[16..18].copy_from_slice(&0x5678u16.to_be_bytes());
+                l4[20..28].fill(0xA5);
+                (l4, 16)
+            }
+            58 => {
+                let mut l4 = vec![0u8; 24];
+                l4[0] = if dport == 0 { 128 } else { 129 };
+                l4[2..4].copy_from_slice(&0x3456u16.to_be_bytes());
+                l4[4..6].copy_from_slice(&sport.to_be_bytes());
+                l4[6..8].copy_from_slice(&1u16.to_be_bytes());
+                l4[8..24].fill(0x5C);
+                (l4, 2)
+            }
+            _ => unreachable!(),
+        }
+    };
+
+    let lan_prefix: [u8; 8] = lan_host().octets()[..8].try_into().unwrap();
+    let wan_prefix: [u8; 8] = wan_npt_addr().octets()[..8].try_into().unwrap();
     let non_init_payload = [0xCA, 0xFE, 0xBA, 0xBE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
-    let eg1 = build_frag(lan_host(), remote(), 17, 0x1111_2222, 0, true, &udp_first);
-    let mut out = vec![0u8; eg1.len() + 8];
-    let r = skel
-        .progs
-        .egress_nat_v6
-        .test_run(ProgramInput {
-            data_in: Some(&eg1),
-            data_out: Some(&mut out),
-            ..Default::default()
-        })
-        .expect("xdp egress first frag failed");
-    assert_eq!(r.return_value, XDP_PASS);
+    // Cover UDP (17), TCP (6), and ICMPv6 Echo (58) + Hop-by-Hop extension header +
+    // exact RFC 1624 L4 checksum math on first fragment for both XDP egress & ingress.
+    for (idx, (proto, with_hbh)) in
+        [(17u8, false), (6u8, false), (58u8, false), (6u8, true), (58u8, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let eg_fid = 0x1111_2220 + idx as u32;
+        let in_fid = 0x3333_4440 + idx as u32;
+        let sport = 12345 + idx as u16;
+        let (eg_l4, csum_rel) = build_first_l4(proto, sport, if proto == 58 { 0 } else { 9999 });
+        let l4_off = 14 + 40 + (if with_hbh { 16 } else { 8 });
+        let csum_off = l4_off + csum_rel;
 
-    let eg2 = build_frag(lan_host(), remote(), 17, 0x1111_2222, 8, false, &non_init_payload);
-    let mut out2 = vec![0u8; eg2.len() + 8];
-    let r2 = skel
-        .progs
-        .egress_nat_v6
-        .test_run(ProgramInput {
-            data_in: Some(&eg2),
-            data_out: Some(&mut out2),
-            ..Default::default()
-        })
-        .expect("xdp egress non-initial frag failed");
-    assert_eq!(r2.return_value, XDP_PASS);
-    let d2 = packet_data(r2.data.as_deref().unwrap());
-    assert_eq!(&d2[0..14], &eg2[0..14], "XDP egress must not corrupt Ethernet MACs");
-    assert_eq!(&d2[14..22], &eg2[14..22], "XDP egress must not corrupt IPv6 Flow Label");
-    assert_eq!(&d2[22..30], &wan_npt_addr().octets()[..8]);
-    assert_eq!(&d2[30..], &eg2[30..]);
+        let eg1 = build_frag(lan_host(), remote(), proto, eg_fid, 0, true, with_hbh, &eg_l4);
+        let old_eg_csum = u16::from_be_bytes([eg1[csum_off], eg1[csum_off + 1]]);
+        let exp_eg_csum = rfc1624_prefix_swap_csum(old_eg_csum, lan_prefix, wan_prefix);
+        let mut out = vec![0u8; eg1.len() + 8];
+        let r = skel
+            .progs
+            .egress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&eg1),
+                data_out: Some(&mut out),
+                ..Default::default()
+            })
+            .expect("xdp egress first frag failed");
+        assert_eq!(r.return_value, XDP_PASS);
+        let d1 = packet_data(r.data.as_deref().unwrap());
+        assert_eq!(
+            u16::from_be_bytes([d1[csum_off], d1[csum_off + 1]]),
+            exp_eg_csum,
+            "XDP egress first frag (proto={proto}, hbh={with_hbh}) L4 checksum mismatch"
+        );
 
-    let mut udp_reply_first = Vec::with_capacity(24);
-    udp_reply_first.extend_from_slice(&9999u16.to_be_bytes());
-    udp_reply_first.extend_from_slice(&12345u16.to_be_bytes());
-    udp_reply_first.extend_from_slice(&(8u16 + 64u16).to_be_bytes());
-    udp_reply_first.extend_from_slice(&0x2345u16.to_be_bytes());
-    udp_reply_first.extend_from_slice(&[0x5Bu8; 16]);
+        let eg2 =
+            build_frag(lan_host(), remote(), proto, eg_fid, 8, false, false, &non_init_payload);
+        let mut out2 = vec![0u8; eg2.len() + 8];
+        let r2 = skel
+            .progs
+            .egress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&eg2),
+                data_out: Some(&mut out2),
+                ..Default::default()
+            })
+            .expect("xdp egress non-initial frag failed");
+        assert_eq!(r2.return_value, XDP_PASS);
+        let d2 = packet_data(r2.data.as_deref().unwrap());
+        assert_eq!(&d2[0..14], &eg2[0..14], "XDP egress must not corrupt Ethernet MACs");
+        assert_eq!(&d2[14..22], &eg2[14..22], "XDP egress must not corrupt IPv6 Flow Label");
+        assert_eq!(&d2[22..30], &wan_prefix);
+        assert_eq!(&d2[30..], &eg2[30..]);
 
-    let in1 = build_frag(remote(), wan_npt_addr(), 17, 0x3333_4444, 0, true, &udp_reply_first);
-    let mut in_out1 = vec![0u8; in1.len() + XDP_PIPE_META_LEN];
-    let ri1 = skel
-        .progs
-        .ingress_nat_v6
-        .test_run(ProgramInput {
-            data_in: Some(&in1),
-            data_out: Some(&mut in_out1),
-            ..Default::default()
-        })
-        .expect("xdp ingress first frag failed");
-    assert_eq!(ri1.return_value, XDP_PASS);
+        let (in_sport, in_dport) = if proto == 58 { (sport, 1) } else { (9999, sport) };
+        let (in_l4, _) = build_first_l4(proto, in_sport, in_dport);
+        let in1 = build_frag(remote(), wan_npt_addr(), proto, in_fid, 0, true, with_hbh, &in_l4);
+        let old_in_csum = u16::from_be_bytes([in1[csum_off], in1[csum_off + 1]]);
+        let exp_in_csum = rfc1624_prefix_swap_csum(old_in_csum, wan_prefix, lan_prefix);
+        let mut in_out1 = vec![0u8; in1.len() + XDP_PIPE_META_LEN];
+        let ri1 = skel
+            .progs
+            .ingress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&in1),
+                data_out: Some(&mut in_out1),
+                ..Default::default()
+            })
+            .expect("xdp ingress first frag failed");
+        assert_eq!(ri1.return_value, XDP_PASS);
+        let di1 = packet_data(ri1.data.as_deref().unwrap());
+        assert_eq!(
+            u16::from_be_bytes([di1[csum_off], di1[csum_off + 1]]),
+            exp_in_csum,
+            "XDP ingress first frag (proto={proto}, hbh={with_hbh}) L4 checksum mismatch"
+        );
 
-    let in2 = build_frag(remote(), wan_npt_addr(), 17, 0x3333_4444, 8, false, &non_init_payload);
-    let mut in_out2 = vec![0u8; in2.len() + XDP_PIPE_META_LEN];
-    let ri2 = skel
-        .progs
-        .ingress_nat_v6
-        .test_run(ProgramInput {
-            data_in: Some(&in2),
-            data_out: Some(&mut in_out2),
-            ..Default::default()
-        })
-        .expect("xdp ingress non-initial frag failed");
-    assert_eq!(ri2.return_value, XDP_PASS);
-    let di2 = packet_data(ri2.data.as_deref().unwrap());
-    assert_eq!(&di2[0..14], &in2[0..14], "XDP ingress must not corrupt Ethernet MACs");
-    assert_eq!(&di2[14..38], &in2[14..38], "XDP ingress must not corrupt Flow Label / src IP");
-    assert_eq!(&di2[38..46], &lan_host().octets()[..8]);
-    assert_eq!(&di2[46..], &in2[46..]);
+        let in2 =
+            build_frag(remote(), wan_npt_addr(), proto, in_fid, 8, false, false, &non_init_payload);
+        let mut in_out2 = vec![0u8; in2.len() + XDP_PIPE_META_LEN];
+        let ri2 = skel
+            .progs
+            .ingress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&in2),
+                data_out: Some(&mut in_out2),
+                ..Default::default()
+            })
+            .expect("xdp ingress non-initial frag failed");
+        assert_eq!(ri2.return_value, XDP_PASS);
+        let di2 = packet_data(ri2.data.as_deref().unwrap());
+        assert_eq!(&di2[0..14], &in2[0..14], "XDP ingress must not corrupt Ethernet MACs");
+        assert_eq!(&di2[14..38], &in2[14..38], "XDP ingress must not corrupt Flow Label / src IP");
+        assert_eq!(&di2[38..46], &lan_prefix);
+        assert_eq!(&di2[46..], &in2[46..]);
+    }
 }
 
 #[test]
@@ -666,4 +742,104 @@ fn xdp_static_nat6_zero_prefix_blocks_cross_id_byte_squatting_and_slash48_mismat
         })
         .unwrap();
     assert_eq!(r.return_value, XDP_DROP);
+}
+
+#[test]
+fn xdp_static_nat6_all_port_zero_rule_passes_bidirectional_and_blocks_nibble_collision() {
+    const XDP_DROP: u32 = 1;
+
+    let mut builder = XdpNat6SkelBuilder::default();
+    let pin_root = crate::tests::isolated_pin_root("nat-v6-xdp-static-port-zero");
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+    let mut open_object = MaybeUninit::uninit();
+    let mut open_skel = builder.open(&mut open_object).unwrap();
+    {
+        let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+        rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(wan_ip()));
+        rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(60);
+        rodata.current_ifindex = IFINDEX;
+    }
+    let skel = open_skel.load().unwrap();
+
+    // port == 0 wildcard static NATv6 rule for lan_host (nibble 0x5).
+    crate::maps::nat::add_static_nat6_mapping(
+        &skel.maps.nat6_static_map,
+        vec![StaticNatMappingV6Item { port: 0, lan_ip: lan_host(), l4_protocol: 17 }],
+    );
+
+    let colliding_attacker = Ipv6Addr::from_str("fd00:dead:beef:1115::100").unwrap();
+    let benign_other_vlan = Ipv6Addr::from_str("fd00:dead:beef:1112::100").unwrap();
+    let benign_wan_npt = Ipv6Addr::from_str("2409:8888:6666:4f22::100").unwrap();
+
+    // 1) Cross-subnet colliding nibble attacker is blocked on arbitrary port even before CT.
+    let squat = build_ipv6_udp(colliding_attacker, remote(), 51820, 9999);
+    let mut out = vec![0u8; squat.len() + 8];
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&squat),
+            data_out: Some(&mut out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_DROP, "port==0 rule must block colliding nibble squatting");
+
+    // 2) Legitimate lan_host bidirectional pass across arbitrary ports (51820 and 8443).
+    for port in [51820u16, 8443u16] {
+        let in_pkt = build_ipv6_udp(remote(), wan_npt_addr(), 9999, port);
+        let mut in_out = vec![0u8; in_pkt.len() + XDP_PIPE_META_LEN];
+        let ri = skel
+            .progs
+            .ingress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&in_pkt),
+                data_out: Some(&mut in_out),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ri.return_value, XDP_PASS, "port==0 ingress on port {port} must pass");
+        assert_eq!(packet_destination(ri.data.as_deref().unwrap()), lan_host());
+
+        let eg_pkt = build_ipv6_udp(lan_host(), remote(), port, 9999);
+        let mut eg_out = vec![0u8; eg_pkt.len() + 8];
+        let re = skel
+            .progs
+            .egress_nat_v6
+            .test_run(ProgramInput {
+                data_in: Some(&eg_pkt),
+                data_out: Some(&mut eg_out),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(re.return_value, XDP_PASS, "port==0 egress on port {port} must pass");
+        assert_eq!(packet_source(re.data.as_deref().unwrap()), wan_npt_addr());
+    }
+
+    // 3) Post-CT hijack by colliding attacker on port 51820 still drops and preserves static CT.
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&squat),
+            data_out: Some(&mut out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_DROP);
+
+    // 4) Non-colliding VLAN host (nibble 0x2) still works normally.
+    let benign = build_ipv6_udp(benign_other_vlan, remote(), 51820, 9999);
+    let mut benign_out = vec![0u8; benign.len() + 8];
+    let r = skel
+        .progs
+        .egress_nat_v6
+        .test_run(ProgramInput {
+            data_in: Some(&benign),
+            data_out: Some(&mut benign_out),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value, XDP_PASS);
+    assert_eq!(packet_source(r.data.as_deref().unwrap()), benign_wan_npt);
 }

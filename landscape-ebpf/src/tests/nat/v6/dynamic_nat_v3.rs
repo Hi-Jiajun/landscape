@@ -767,6 +767,51 @@ mod tests {
         pkt
     }
 
+    fn build_ipv6_fragment_with_hbh(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_hdr: u8,
+        frag_id: u32,
+        frag_offset_units: u16,
+        more_fragments: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(14 + 40 + 8 + 8 + payload.len());
+        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        pkt.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        pkt.extend_from_slice(&[0x86, 0xDD]);
+        pkt.extend_from_slice(&[0x62, 0x8A, 0xBC, 0xDE]);
+        let payload_len = (8 + 8 + payload.len()) as u16;
+        pkt.extend_from_slice(&payload_len.to_be_bytes());
+        pkt.push(0); // Next Header: Hop-by-Hop Options
+        pkt.push(64);
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        // Hop-by-Hop Options extension header (8 bytes): next=44 (Fragment), hdr_ext_len=0, PadN
+        pkt.extend_from_slice(&[44, 0, 1, 4, 0, 0, 0, 0]);
+        // Fragment extension header (8 bytes).
+        pkt.push(next_hdr);
+        pkt.push(0);
+        let off_flags = (frag_offset_units << 3) | u16::from(more_fragments);
+        pkt.extend_from_slice(&off_flags.to_be_bytes());
+        pkt.extend_from_slice(&frag_id.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn rfc1624_prefix_swap_csum(old_csum: u16, old_prefix: [u8; 8], new_prefix: [u8; 8]) -> u16 {
+        let mut sum: u32 = u32::from(!old_csum);
+        for i in (0..8).step_by(2) {
+            let old_w = u16::from_be_bytes([old_prefix[i], old_prefix[i + 1]]);
+            let new_w = u16::from_be_bytes([new_prefix[i], new_prefix[i + 1]]);
+            sum += u32::from(!old_w) + u32::from(new_w);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
     fn build_first_frag_l4_payload(l4_proto: u8, sport: u16, dport: u16) -> Vec<u8> {
         match l4_proto {
             17 => {
@@ -791,6 +836,27 @@ mod tests {
                 l4[20..28].fill(0xA5);
                 l4
             }
+            58 => {
+                // ICMPv6 Echo Request (type=128) or Reply (type=129) + 16B payload.
+                // Note: sport carries the Echo identifier; dport==0 => Request, else Reply.
+                let mut l4 = vec![0u8; 24];
+                l4[0] = if dport == 0 { 128 } else { 129 };
+                l4[1] = 0; // code
+                l4[2..4].copy_from_slice(&0x3456u16.to_be_bytes()); // initial checksum
+                l4[4..6].copy_from_slice(&sport.to_be_bytes()); // identifier
+                l4[6..8].copy_from_slice(&1u16.to_be_bytes()); // sequence
+                l4[8..24].fill(0x5C);
+                l4
+            }
+            _ => panic!("unsupported proto {l4_proto}"),
+        }
+    }
+
+    fn l4_csum_rel_offset(l4_proto: u8) -> usize {
+        match l4_proto {
+            17 => 6,
+            6 => 16,
+            58 => 2,
             _ => panic!("unsupported proto {l4_proto}"),
         }
     }
@@ -801,11 +867,20 @@ mod tests {
         let dst = remote();
         let wan_npt_src = Ipv6Addr::from_str("2409:8888:6666:4f25::200").unwrap();
         let prefix_len: u8 = 60;
+        let src_prefix: [u8; 8] = src.octets()[..8].try_into().unwrap();
 
-        for (idx, l4_proto) in [17u8, 6u8].into_iter().enumerate() {
+        // Cover UDP (17), TCP (6), and ICMPv6 Echo (58), both plain and with
+        // Hop-by-Hop extension header before Fragment header, plus mathematical
+        // RFC 1624 L4 checksum verification on the initial fragment.
+        for (idx, (l4_proto, with_hbh)) in
+            [(17u8, false), (6u8, false), (58u8, false), (17u8, true), (58u8, true)]
+                .into_iter()
+                .enumerate()
+        {
             let mut builder = TcNat6SkelBuilder::default();
-            let pin_root =
-                crate::tests::isolated_pin_root(&format!("nat-v6-tc-frag-noninit-{l4_proto}"));
+            let pin_root = crate::tests::isolated_pin_root(&format!(
+                "nat-v6-tc-frag-noninit-{l4_proto}-{with_hbh}"
+            ));
             builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
             let mut open_object = MaybeUninit::uninit();
             let mut open_skel = builder.open(&mut open_object).unwrap();
@@ -817,15 +892,19 @@ mod tests {
             let skel = open_skel.load().unwrap();
 
             let frag_id = 0x1020_3040 + idx as u32;
-            let first_eg = build_ipv6_fragment(
-                src,
-                dst,
-                l4_proto,
-                frag_id,
-                0,
-                true,
-                &build_first_frag_l4_payload(l4_proto, CLIENT_PORT, 443),
-            );
+            let eg_dport = if l4_proto == 58 { 0 } else { 443 };
+            let first_payload = build_first_frag_l4_payload(l4_proto, CLIENT_PORT, eg_dport);
+            let first_eg = if with_hbh {
+                build_ipv6_fragment_with_hbh(src, dst, l4_proto, frag_id, 0, true, &first_payload)
+            } else {
+                build_ipv6_fragment(src, dst, l4_proto, frag_id, 0, true, &first_payload)
+            };
+            let l4_off = 14 + 40 + (if with_hbh { 8 } else { 0 }) + 8;
+            let csum_off = l4_off + l4_csum_rel_offset(l4_proto);
+            let old_eg_csum = u16::from_be_bytes([first_eg[csum_off], first_eg[csum_off + 1]]);
+            let expected_eg_csum =
+                rfc1624_prefix_swap_csum(old_eg_csum, src_prefix, PREFIX60_WAN_NPT_PREFIX);
+
             let mut ctx = TestSkb { ifindex: IFINDEX, ..Default::default() };
             let mut out1 = vec![0u8; first_eg.len()];
             let r1 = skel
@@ -840,6 +919,11 @@ mod tests {
                 .expect("egress first frag failed");
             assert_eq!(r1.return_value as i32, -1);
             assert_eq!(&out1[22..30], &PREFIX60_WAN_NPT_PREFIX);
+            let got_eg_csum = u16::from_be_bytes([out1[csum_off], out1[csum_off + 1]]);
+            assert_eq!(
+                got_eg_csum, expected_eg_csum,
+                "TC egress first fragment (proto={l4_proto}, hbh={with_hbh}) L4 checksum mismatch"
+            );
 
             // Second (non-initial) egress fragment: must rewrite only src prefix bytes 22..30,
             // leaving Ethernet MACs (0..14), IPv6 Flow Label (14..18), and payload untouched.
@@ -865,15 +949,34 @@ mod tests {
 
             // Now test ingress fragmented reply matching the established CT.
             let in_frag_id = 0x5060_7080 + idx as u32;
-            let first_in = build_ipv6_fragment(
-                dst,
-                wan_npt_src,
-                l4_proto,
-                in_frag_id,
-                0,
-                true,
-                &build_first_frag_l4_payload(l4_proto, 443, CLIENT_PORT),
-            );
+            let (in_sport, in_dport) =
+                if l4_proto == 58 { (CLIENT_PORT, 1) } else { (443, CLIENT_PORT) };
+            let in_first_payload = build_first_frag_l4_payload(l4_proto, in_sport, in_dport);
+            let first_in = if with_hbh {
+                build_ipv6_fragment_with_hbh(
+                    dst,
+                    wan_npt_src,
+                    l4_proto,
+                    in_frag_id,
+                    0,
+                    true,
+                    &in_first_payload,
+                )
+            } else {
+                build_ipv6_fragment(
+                    dst,
+                    wan_npt_src,
+                    l4_proto,
+                    in_frag_id,
+                    0,
+                    true,
+                    &in_first_payload,
+                )
+            };
+            let old_in_csum = u16::from_be_bytes([first_in[csum_off], first_in[csum_off + 1]]);
+            let expected_in_csum =
+                rfc1624_prefix_swap_csum(old_in_csum, PREFIX60_WAN_NPT_PREFIX, src_prefix);
+
             let mut out_in1 = vec![0u8; first_in.len()];
             let ri1 = skel
                 .progs
@@ -887,6 +990,11 @@ mod tests {
                 .expect("ingress first frag failed");
             assert_eq!(ri1.return_value as i32, 0);
             assert_eq!(&out_in1[38..46], &src.octets()[..8]);
+            let got_in_csum = u16::from_be_bytes([out_in1[csum_off], out_in1[csum_off + 1]]);
+            assert_eq!(
+                got_in_csum, expected_in_csum,
+                "TC ingress first fragment (proto={l4_proto}, hbh={with_hbh}) L4 checksum mismatch"
+            );
 
             let second_in = build_ipv6_fragment(
                 dst,

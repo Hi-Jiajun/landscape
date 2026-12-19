@@ -683,6 +683,36 @@ mod tests {
     }
 
     #[test]
+    fn release_ref_reverse_cas_contention_retries_and_preserves_concurrent_ref() {
+        // Reverse CAS race (P2-6 / F-78): this CPU observed (ACTIVE, 1) and tried
+        // to close the mapping to (CLOSED, 1), while another CPU concurrently opened
+        // a second connection incrementing state_ref to (ACTIVE, 2).
+        // CAS MUST fail, restart in CT_RELEASE_REF without closing the mapping, and
+        // on the next tick decrement (ACTIVE, 2) -> (ACTIVE, 1) and delete only this CT.
+        with_skel(|skel| {
+            put_lan(&skel.maps.napt_from_lan, PROTO_UDP, &lan_value(KIND_DYNAMIC, GENERATION));
+            put_wan(
+                &skel.maps.napt_from_wan,
+                PROTO_UDP,
+                &wan_value(KIND_DYNAMIC, GENERATION, state_ref(STATE_ACTIVE, 2)),
+            );
+            put_ct(&skel.maps.napt_ct, PROTO_UDP, &ct_value(CT_RELEASE_REF, GENERATION, 0));
+
+            let contended = run_release_ref_race(skel, PROTO_UDP, state_ref(STATE_ACTIVE, 1));
+            assert_eq!(contended.action, STEP_RESTART);
+            assert_eq!(contended.timer_exists, 1, "CT must survive reverse CAS contention");
+            assert_eq!(contended.status, CT_RELEASE_REF);
+            assert_eq!(contended.next_timeout, DELETE_RETRY_INTERVAL);
+            assert_dynamic_mapping(skel, STATE_ACTIVE, 2);
+
+            let retry = run_step(skel, PROTO_UDP, false);
+            assert_eq!(retry.action, STEP_DELETE_CT);
+            assert_eq!(retry.timer_exists, 0, "this CT releases its ref and exits cleanly");
+            assert_dynamic_mapping(skel, STATE_ACTIVE, 1);
+        });
+    }
+
+    #[test]
     fn resolve_preserves_cleanup_and_pending_ct_on_generation_mismatch() {
         for status in
             [CT_PENDING_REF, CT_RELEASE_REF, CT_DELETE_EGRESS, CT_DELETE_INGRESS, CT_PUSH_QUEUE]
