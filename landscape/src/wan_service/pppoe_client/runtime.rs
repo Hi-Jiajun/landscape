@@ -1,7 +1,17 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
+use netlink_packet_route::{
+    RouteNetlinkMessage,
+    link::{LinkAttribute, LinkFlags, LinkMessage},
+};
+use netlink_sys::AsyncSocket;
+use rtnetlink::constants::RTMGRP_LINK;
+use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep};
+use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 use landscape_common::net_proto::ppp::{PPPOption, PointToPoint};
 use landscape_common::service::{ServiceHandle, ServiceStatus};
@@ -12,6 +22,7 @@ use landscape_common::wan_link::{
 use landscape_ebpf::chain::wan_link::WanLinkDataplane;
 
 use super::PPPoEClientConfig;
+use crate::netlink::handle::create_connection_with_messages;
 use crate::sys_service::route::IpRouteService;
 
 use super::error::PppoeError;
@@ -21,6 +32,174 @@ use super::{
     LCP_ECHO_INTERVAL, MAX_ECHO_FAILURES, MAX_NAK_LOOPS, OPT_AUTH, OPT_MAGIC, OPT_MRU, PppoeResult,
     SessionPacket, echo_reply_is_valid_liveness, send_padt, send_pppoe_session_frame,
 };
+
+pub(crate) const DEFAULT_REDIAL_BACKOFF_BASE_SECS: u64 = 5;
+pub(crate) const DEFAULT_REDIAL_BACKOFF_MAX_SECS: u64 = 5 * 60;
+pub(crate) const EXPLICIT_REDIAL_BACKOFF_MAX_SECS: u64 = 30 * 60;
+
+/// Compute bounded exponential redial backoff for `retry_count` (1-indexed).
+///
+/// - When `base_override` is `None`: `5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 300s`.
+/// - When `base_override` is `Some(base)`: `base * 2^(retry_count - 1)` capped at
+///   `max(30 minutes, base)` (so `Some(0)` stays 0 s and test overrides stay fast).
+pub(crate) fn compute_redial_backoff(base_override: Option<u64>, retry_count: u64) -> Duration {
+    if retry_count == 0 {
+        return Duration::ZERO;
+    }
+    let shift = retry_count.saturating_sub(1).min(63) as u32;
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let (base, cap) = match base_override {
+        Some(base) => (base, EXPLICIT_REDIAL_BACKOFF_MAX_SECS.max(base)),
+        None => (DEFAULT_REDIAL_BACKOFF_BASE_SECS, DEFAULT_REDIAL_BACKOFF_MAX_SECS),
+    };
+    Duration::from_secs(base.saturating_mul(factor).min(cap))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackoffWaitOutcome {
+    Elapsed,
+    CarrierRecovered,
+    Stopped,
+}
+
+/// Wait for redial backoff, waking immediately on a fresh carrier-recovery
+/// transition (`LOWER_UP`) or service cancellation.
+pub(crate) async fn wait_redial_backoff(
+    delay: Duration,
+    carrier_wake: &mut watch::Receiver<u64>,
+    stop_token: &CancellationToken,
+) -> BackoffWaitOutcome {
+    if stop_token.is_cancelled() {
+        return BackoffWaitOutcome::Stopped;
+    }
+    // Discard any carrier-recovery signal observed before entering backoff so
+    // only a fresh transition arriving while we are sleeping wakes us early.
+    let _ = carrier_wake.borrow_and_update();
+
+    let carrier_recovered = async {
+        if carrier_wake.changed().await.is_err() {
+            // Watcher task stopped (e.g. netlink unavailable); fall back to timer.
+            std::future::pending::<()>().await;
+        }
+    };
+
+    tokio::select! {
+        biased;
+        _ = stop_token.cancelled() => BackoffWaitOutcome::Stopped,
+        _ = carrier_recovered => BackoffWaitOutcome::CarrierRecovered,
+        _ = sleep(delay) => BackoffWaitOutcome::Elapsed,
+    }
+}
+
+/// Tracks physical carrier state for a single interface and fires strictly on
+/// `false -> true` transitions (`LOWER_UP` / `IFLA_CARRIER = 1`), preventing
+/// steady-state `RTM_NEWLINK` notifications from spin-waking the redial loop.
+#[derive(Debug)]
+pub(crate) struct CarrierRecoveryTracker {
+    target_ifindex: u32,
+    carrier_up: Option<bool>,
+}
+
+impl CarrierRecoveryTracker {
+    pub(crate) fn new(target_ifindex: u32, initial_carrier_up: Option<bool>) -> Self {
+        Self { target_ifindex, carrier_up: initial_carrier_up }
+    }
+
+    pub(crate) fn observe_message(
+        &mut self,
+        message: &NetlinkMessage<RouteNetlinkMessage>,
+    ) -> bool {
+        let NetlinkPayload::InnerMessage(inner) = &message.payload else {
+            return false;
+        };
+
+        match inner {
+            RouteNetlinkMessage::NewLink(link) if link.header.index == self.target_ifindex => {
+                let next_up = extract_carrier_up(link);
+                let prev = self.carrier_up.replace(next_up);
+                matches!((prev, next_up), (Some(false), true))
+            }
+            RouteNetlinkMessage::DelLink(link) if link.header.index == self.target_ifindex => {
+                self.carrier_up = Some(false);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+fn extract_carrier_up(link: &LinkMessage) -> bool {
+    if let Some(carrier) = link.attributes.iter().find_map(|attr| match attr {
+        LinkAttribute::Carrier(c) => Some(*c != 0),
+        _ => None,
+    }) {
+        return carrier;
+    }
+    link.header.flags.contains(LinkFlags::LowerUp)
+}
+
+/// Spawn a lightweight `RTMGRP_LINK` watcher bound to `stop_token` that signals
+/// `watch::Receiver<u64>` whenever `ifindex` transitions from carrier-down to
+/// carrier-up (`LOWER_UP`). Degrades gracefully to timer-only backoff if
+/// netlink cannot be opened.
+fn spawn_carrier_recovery_watcher(
+    ifindex: u32,
+    iface_name: String,
+    stop_token: CancellationToken,
+) -> watch::Receiver<u64> {
+    let (tx, rx) = watch::channel(0u64);
+    tokio::spawn(async move {
+        let Ok((mut connection, handle, mut messages)) = create_connection_with_messages() else {
+            tracing::debug!(
+                iface_name = %iface_name,
+                ifindex,
+                "netlink carrier watcher unavailable; using timer-only PPPoE redial backoff"
+            );
+            return;
+        };
+
+        let addr = netlink_sys::SocketAddr::new(0, RTMGRP_LINK);
+        if let Err(e) = connection.socket_mut().socket_mut().bind(&addr) {
+            tracing::debug!(
+                iface_name = %iface_name,
+                ifindex,
+                error = %e,
+                "failed to bind RTMGRP_LINK for PPPoE carrier watcher; using timer-only backoff"
+            );
+            return;
+        }
+
+        let conn_task = tokio::spawn(connection);
+
+        let initial_carrier_up =
+            match handle.link().get().match_index(ifindex).execute().try_next().await {
+                Ok(Some(link)) => Some(extract_carrier_up(&link)),
+                _ => None,
+            };
+        let mut tracker = CarrierRecoveryTracker::new(ifindex, initial_carrier_up);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_token.cancelled() => break,
+                item = messages.next() => {
+                    let Some((message, _)) = item else { break };
+                    if tracker.observe_message(&message) {
+                        tracing::info!(
+                            iface_name = %iface_name,
+                            ifindex,
+                            "physical carrier recovered (LOWER_UP), waking PPPoE redial backoff"
+                        );
+                        tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                    }
+                }
+            }
+        }
+
+        conn_task.abort();
+    });
+    rx
+}
 
 async fn shutdown_session(
     session_handle: &mut Option<SessionHandle>,
@@ -69,11 +248,12 @@ pub async fn run(
     let mut immediate_redial = false;
     let mut session_handle: Option<SessionHandle> = None;
     let stop_token = status_rx.stop_token();
+    let mut carrier_wake =
+        spawn_carrier_recovery_watcher(config.index, config.iface_name.clone(), stop_token.clone());
 
     loop {
         if retry_count > 0 && !(immediate_redial && retry_count == 1) {
-            let backoff_base = config.redial_backoff_base_secs.unwrap_or(5 * 60);
-            let delay = Duration::from_secs((backoff_base * retry_count).min(30 * 60));
+            let delay = compute_redial_backoff(config.redial_backoff_base_secs, retry_count);
             swap_if_changed(
                 &v4_runtime,
                 V4Runtime::Pppoe(PppoeRuntime::RedialBackoff {
@@ -81,10 +261,24 @@ pub async fn run(
                     retry_in_secs: delay.as_secs(),
                 }),
             );
-            tokio::select! {
-                _ = sleep(delay) => {},
-                _ = stop_token.cancelled() => {
-                    shutdown_session(&mut session_handle, &route_service, &dataplane, session.as_ref()).await;
+            match wait_redial_backoff(delay, &mut carrier_wake, &stop_token).await {
+                BackoffWaitOutcome::Elapsed => {}
+                BackoffWaitOutcome::CarrierRecovered => {
+                    tracing::info!(
+                        iface_name = %config.iface_name,
+                        previous_retry_count = retry_count,
+                        "carrier recovered during backoff, redialing immediately"
+                    );
+                    retry_count = 0;
+                }
+                BackoffWaitOutcome::Stopped => {
+                    shutdown_session(
+                        &mut session_handle,
+                        &route_service,
+                        &dataplane,
+                        session.as_ref(),
+                    )
+                    .await;
                     status_rx.just_change_status(ServiceStatus::Stop);
                     break;
                 }
@@ -732,5 +926,118 @@ mod tests {
         assert!(!redial_immediately_after(&PppoeError::DiscoveryRejected("x".into())));
         assert!(!redial_immediately_after(&PppoeError::AuthFailed("x".into())));
         assert!(!redial_immediately_after(&PppoeError::ChannelClosed));
+    }
+
+    #[test]
+    fn default_redial_backoff_is_bounded_exponential() {
+        let seq: Vec<u64> =
+            (0..=9).map(|attempt| compute_redial_backoff(None, attempt).as_secs()).collect();
+        assert_eq!(seq, vec![0, 5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(
+            compute_redial_backoff(None, u64::MAX).as_secs(),
+            DEFAULT_REDIAL_BACKOFF_MAX_SECS
+        );
+    }
+
+    #[test]
+    fn explicit_redial_backoff_base_is_respected_and_bounded() {
+        assert_eq!(compute_redial_backoff(Some(0), 1), Duration::ZERO);
+        assert_eq!(compute_redial_backoff(Some(0), 50), Duration::ZERO);
+
+        let one_sec: Vec<u64> =
+            (1..=12).map(|attempt| compute_redial_backoff(Some(1), attempt).as_secs()).collect();
+        assert_eq!(one_sec, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800]);
+
+        let fifteen_sec: Vec<u64> =
+            (1..=9).map(|attempt| compute_redial_backoff(Some(15), attempt).as_secs()).collect();
+        assert_eq!(fifteen_sec, vec![15, 30, 60, 120, 240, 480, 960, 1800, 1800]);
+
+        // An explicit base larger than the 30-minute default cap is not shrunk below itself.
+        assert_eq!(compute_redial_backoff(Some(3600), 1).as_secs(), 3600);
+        assert_eq!(compute_redial_backoff(Some(3600), 5).as_secs(), 3600);
+    }
+
+    fn link_msg(
+        ifindex: u32,
+        flags: LinkFlags,
+        carrier: Option<u8>,
+        del: bool,
+    ) -> NetlinkMessage<RouteNetlinkMessage> {
+        let mut link = LinkMessage::default();
+        link.header.index = ifindex;
+        link.header.flags = flags;
+        if let Some(c) = carrier {
+            link.attributes.push(LinkAttribute::Carrier(c));
+        }
+        if del {
+            NetlinkMessage::from(RouteNetlinkMessage::DelLink(link))
+        } else {
+            NetlinkMessage::from(RouteNetlinkMessage::NewLink(link))
+        }
+    }
+
+    #[test]
+    fn carrier_recovery_tracker_triggers_only_on_down_to_up_edge_for_target_ifindex() {
+        let mut tracker = CarrierRecoveryTracker::new(7, None);
+
+        // First observation UP (steady state) must not trigger a spurious wake.
+        assert!(!tracker.observe_message(&link_msg(
+            7,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
+            false
+        )));
+        // Repeated steady-state UP updates must not spin-wake.
+        assert!(!tracker.observe_message(&link_msg(
+            7,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
+            false
+        )));
+        // Foreign interface down->up must be ignored.
+        assert!(!tracker.observe_message(&link_msg(99, LinkFlags::Up, Some(0), false)));
+        assert!(!tracker.observe_message(&link_msg(
+            99,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
+            false
+        )));
+
+        // Target carrier drops: records false, does not wake.
+        assert!(!tracker.observe_message(&link_msg(7, LinkFlags::Up, Some(0), false)));
+        // Repeated down events do not wake.
+        assert!(!tracker.observe_message(&link_msg(7, LinkFlags::Up, Some(0), false)));
+        // Target carrier recovers (false -> true): MUST wake.
+        assert!(tracker.observe_message(&link_msg(
+            7,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
+            false
+        )));
+        // Subsequent steady-state UP updates do not re-trigger.
+        assert!(!tracker.observe_message(&link_msg(
+            7,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
+            false
+        )));
+
+        // Link deletion resets state to down, so recreating with LowerUp triggers recovery.
+        assert!(!tracker.observe_message(&link_msg(7, LinkFlags::empty(), None, true)));
+        assert!(tracker.observe_message(&link_msg(
+            7,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            None,
+            false
+        )));
+
+        // Tracker seeded with initial carrier_up = Some(false) wakes on the very first LOWER_UP.
+        let mut initially_down = CarrierRecoveryTracker::new(11, Some(false));
+        assert!(initially_down.observe_message(&link_msg(
+            11,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            None,
+            false
+        )));
     }
 }

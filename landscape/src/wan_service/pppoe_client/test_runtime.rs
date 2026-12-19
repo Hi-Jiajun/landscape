@@ -902,3 +902,83 @@ async fn peer_termination_request_is_acked() {
         .unwrap();
     assert!(matches!(result, Err(PppoeError::PeerTerminated)));
 }
+
+// ── redial backoff & carrier recovery wakeup (F-83) ───────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn backoff_wait_wakes_immediately_on_carrier_recovery() {
+    use super::runtime::{BackoffWaitOutcome, wait_redial_backoff};
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let (tx, mut rx) = watch::channel(0u64);
+    let stop = CancellationToken::new();
+
+    let wake_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send_modify(|n| *n += 1);
+    });
+
+    let start = tokio::time::Instant::now();
+    let outcome = wait_redial_backoff(Duration::from_secs(300), &mut rx, &stop).await;
+    let elapsed = start.elapsed();
+
+    wake_task.await.unwrap();
+    assert_eq!(outcome, BackoffWaitOutcome::CarrierRecovered);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "carrier recovery must interrupt 300s backoff immediately, elapsed={elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_wait_ignores_stale_carrier_signal_before_sleep() {
+    use super::runtime::{BackoffWaitOutcome, wait_redial_backoff};
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let (tx, mut rx) = watch::channel(0u64);
+    let stop = CancellationToken::new();
+
+    // Signal fires before backoff begins; must not cause an immediate zero-delay wake.
+    tx.send_modify(|n| *n += 1);
+
+    let start = tokio::time::Instant::now();
+    let outcome = wait_redial_backoff(Duration::from_secs(5), &mut rx, &stop).await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(outcome, BackoffWaitOutcome::Elapsed);
+    assert_eq!(elapsed, Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_wait_prioritizes_cancellation_over_carrier_and_timer() {
+    use super::runtime::{BackoffWaitOutcome, wait_redial_backoff};
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let (_tx, mut rx) = watch::channel(0u64);
+    let stop = CancellationToken::new();
+    stop.cancel();
+
+    let outcome = wait_redial_backoff(Duration::from_secs(300), &mut rx, &stop).await;
+    assert_eq!(outcome, BackoffWaitOutcome::Stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_wait_falls_back_to_timer_when_carrier_watcher_dropped() {
+    use super::runtime::{BackoffWaitOutcome, wait_redial_backoff};
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let (tx, mut rx) = watch::channel(0u64);
+    drop(tx);
+    let stop = CancellationToken::new();
+
+    let start = tokio::time::Instant::now();
+    let outcome = wait_redial_backoff(Duration::from_secs(5), &mut rx, &stop).await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(outcome, BackoffWaitOutcome::Elapsed);
+    assert_eq!(elapsed, Duration::from_secs(5));
+}
