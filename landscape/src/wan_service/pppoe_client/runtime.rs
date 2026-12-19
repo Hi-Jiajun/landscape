@@ -129,13 +129,16 @@ impl CarrierRecoveryTracker {
 }
 
 fn extract_carrier_up(link: &LinkMessage) -> bool {
-    if let Some(carrier) = link.attributes.iter().find_map(|attr| match attr {
-        LinkAttribute::Carrier(c) => Some(*c != 0),
-        _ => None,
-    }) {
-        return carrier;
+    if !link.header.flags.contains(LinkFlags::LowerUp) {
+        return false;
     }
-    link.header.flags.contains(LinkFlags::LowerUp)
+    link.attributes
+        .iter()
+        .find_map(|attr| match attr {
+            LinkAttribute::Carrier(c) => Some(*c != 0),
+            _ => None,
+        })
+        .unwrap_or(true)
 }
 
 /// Spawn a lightweight `RTMGRP_LINK` watcher bound to `stop_token` that signals
@@ -171,11 +174,20 @@ fn spawn_carrier_recovery_watcher(
 
         let conn_task = tokio::spawn(connection);
 
-        let initial_carrier_up =
-            match handle.link().get().match_index(ifindex).execute().try_next().await {
-                Ok(Some(link)) => Some(extract_carrier_up(&link)),
-                _ => None,
-            };
+        let mut initial_links = handle.link().get().match_index(ifindex).execute();
+        let initial_carrier_up = tokio::select! {
+            biased;
+            _ = stop_token.cancelled() => {
+                conn_task.abort();
+                return;
+            }
+            res = initial_links.try_next() => {
+                match res {
+                    Ok(Some(link)) => Some(extract_carrier_up(&link)),
+                    _ => None,
+                }
+            }
+        };
         let mut tracker = CarrierRecoveryTracker::new(ifindex, initial_carrier_up);
 
         loop {
@@ -1037,6 +1049,24 @@ mod tests {
             11,
             LinkFlags::Up | LinkFlags::LowerUp,
             None,
+            false
+        )));
+
+        // Admin-down on VLAN/veth/virtio often keeps IFLA_CARRIER=1 while clearing
+        // IFF_LOWER_UP; the down->up transition MUST still wake on LOWER_UP recovery.
+        let mut admin_flap = CarrierRecoveryTracker::new(12, Some(true));
+        assert!(!admin_flap.observe_message(&link_msg(12, LinkFlags::empty(), Some(1), false)));
+        // Contradictory LowerUp with Carrier=0 stays down.
+        assert!(!admin_flap.observe_message(&link_msg(
+            12,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(0),
+            false
+        )));
+        assert!(admin_flap.observe_message(&link_msg(
+            12,
+            LinkFlags::Up | LinkFlags::LowerUp,
+            Some(1),
             false
         )));
     }
