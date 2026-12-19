@@ -17,6 +17,10 @@ static __always_inline bool nat6_is_icmp_error(const struct ip6_scan_offsets *of
     return off->icmp_inner_l4_offset != 0;
 }
 
+static __always_inline bool nat6_is_non_initial_frag(const struct ip6_scan_offsets *off) {
+    return off->frag_code == LAND_FRAG_NON_INITIAL;
+}
+
 static __always_inline __u16 nat6_icmp_error_l3_offset(const struct ip6_scan_offsets *off) {
     return off->icmp_error_l3_offset;
 }
@@ -130,12 +134,15 @@ static __always_inline int ipv6_egress_prefix_check_and_replace(
 
     u8 npt_id_mask = (u8)(wan_ro_npt_mask >> 56);
     bool is_icmpx_error = nat6_is_icmp_error(off);
+    bool is_non_initial = nat6_is_non_initial_frag(off);
 
     struct nat6_timer_value *ct_value =
         lookup_ct6_egress(skb, off, src_addr, dst_addr, sport, dport, npt_id_mask);
     if (ct_value) {
         if (!is_icmpx_error) {
-            nat6_ct_advance_pkt(ct_proto, off->tcp_phase, NAT_MAPPING_EGRESS, ct_value);
+            if (!is_non_initial) {
+                nat6_ct_advance_pkt(ct_proto, off->tcp_phase, NAT_MAPPING_EGRESS, ct_value);
+            }
             nat6_metric_accumulate(skb, false, ct_value);
         }
         if (!ct_value->need_prefix_replace) {
@@ -147,7 +154,8 @@ static __always_inline int ipv6_egress_prefix_check_and_replace(
     struct static_nat6_mapping_value *static_val =
         nat6_check_egress_static(ct_proto, src_addr, sport);
 
-    bool allow_create = nat6_allows_create_pkt(ct_proto, off->tcp_phase, is_icmpx_error);
+    bool allow_create =
+        !is_non_initial && nat6_allows_create_pkt(ct_proto, off->tcp_phase, is_icmpx_error);
 
     if (!allow_create) {
         if (!static_val) {
@@ -246,6 +254,15 @@ do_nptv6:
         L4_CSUM_REPLACE_U64_OR_SHOT(ld_from_lan_log, skb, l4_checksum_offset, old_sender_ip_prefix,
                                     new_sender_ip_prefix, BPF_F_PSEUDO_HDR);
 
+    } else if (is_non_initial) {
+        u32 ip_src_offset = l3_offset + offsetof(struct ipv6hdr, saddr);
+
+        __be64 old_ip_prefix, new_ip_prefix;
+        COPY_ADDR_FROM(&old_ip_prefix, src_addr->in6_u.u6_addr32);
+        new_ip_prefix = (old_ip_prefix & wan_ro_npt_mask) | (wan_ro_prefix6.q & ~wan_ro_npt_mask);
+        if (bpf_skb_store_bytes(skb, ip_src_offset, &new_ip_prefix, 8, BPF_F_RECOMPUTE_CSUM)) {
+            return TC_ACT_SHOT;
+        }
     } else {
         u32 l4_checksum_offset = 0;
         if (nat6_l4_checksum(off->l4_offset, outer_proto, &l4_checksum_offset)) {
@@ -321,7 +338,9 @@ static __always_inline int ipv6_ingress_prefix_check_and_replace(
     u8 npt_id_mask = (u8)(wan_ro_npt_mask >> 56);
 
     bool is_icmpx = nat6_is_icmp_error(off);
-    bool allow_create = nat6_allows_create_pkt(ct_proto, off->tcp_phase, is_icmpx);
+    bool is_non_initial = nat6_is_non_initial_frag(off);
+    bool allow_create =
+        !is_non_initial && nat6_allows_create_pkt(ct_proto, off->tcp_phase, is_icmpx);
     bool is_static = false;
     bool need_prefix_replace = false;
 
@@ -345,7 +364,9 @@ static __always_inline int ipv6_ingress_prefix_check_and_replace(
 
         COPY_ADDR_FROM(&local_client_prefix, ct_value->client_prefix);
         if (!is_icmpx) {
-            nat6_ct_advance_pkt(ct_proto, off->tcp_phase, NAT_MAPPING_INGRESS, ct_value);
+            if (!is_non_initial) {
+                nat6_ct_advance_pkt(ct_proto, off->tcp_phase, NAT_MAPPING_INGRESS, ct_value);
+            }
             nat6_metric_accumulate(skb, true, ct_value);
         }
 
@@ -470,6 +491,12 @@ do_ingress_nptv6:
         bpf_skb_store_bytes(skb, ipv6_dst_offset, &local_client_prefix, 8, 0);
         L4_CSUM_REPLACE_U64_OR_SHOT(ld_from_wan_log, skb, l4_checksum_offset, old_inner_ip_prefix,
                                     local_client_prefix, BPF_F_PSEUDO_HDR);
+    } else if (is_non_initial) {
+        u32 dst_ip_offset = l3_offset + offsetof(struct ipv6hdr, daddr);
+        if (bpf_skb_store_bytes(skb, dst_ip_offset, &local_client_prefix, 8,
+                                BPF_F_RECOMPUTE_CSUM)) {
+            return TC_ACT_SHOT;
+        }
     } else {
         u32 l4_checksum_offset = 0;
         if (nat6_l4_checksum(off->l4_offset, outer_proto, &l4_checksum_offset)) {

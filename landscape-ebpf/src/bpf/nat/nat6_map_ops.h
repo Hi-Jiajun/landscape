@@ -6,6 +6,9 @@
 
 static __always_inline int nat6_l4_checksum(u32 l4_offset, u8 l4_protocol,
                                             u32 *l4_checksum_offset) {
+    if (l4_offset == 0) {
+        return NAT_OP_ERR;
+    }
     if (l4_protocol == IPPROTO_TCP) {
         *l4_checksum_offset = l4_offset + offsetof(struct tcphdr, check);
     } else if (l4_protocol == IPPROTO_UDP) {

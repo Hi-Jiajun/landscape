@@ -734,4 +734,189 @@ mod tests {
             "trigger_port should NOT be overwritten — creation-time value preserved"
         );
     }
+
+    fn build_ipv6_fragment(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_hdr: u8,
+        frag_id: u32,
+        frag_offset_units: u16,
+        more_fragments: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(14 + 40 + 8 + payload.len());
+        // Ethernet header: distinct dst/src MACs so any corrupt write at offset 2 or 6 is caught.
+        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        pkt.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        pkt.extend_from_slice(&[0x86, 0xDD]);
+        // IPv6 header with non-zero TC (0x28) and Flow Label (0xabcde) at offsets 14..18.
+        pkt.extend_from_slice(&[0x62, 0x8A, 0xBC, 0xDE]);
+        let payload_len = (8 + payload.len()) as u16;
+        pkt.extend_from_slice(&payload_len.to_be_bytes());
+        pkt.push(44); // Next Header: Fragment
+        pkt.push(64); // Hop Limit
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        // Fragment extension header (8 bytes).
+        pkt.push(next_hdr);
+        pkt.push(0);
+        let off_flags = (frag_offset_units << 3) | u16::from(more_fragments);
+        pkt.extend_from_slice(&off_flags.to_be_bytes());
+        pkt.extend_from_slice(&frag_id.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn build_first_frag_l4_payload(l4_proto: u8, sport: u16, dport: u16) -> Vec<u8> {
+        match l4_proto {
+            17 => {
+                // UDP header with total len larger than this fragment (first fragment).
+                let mut l4 = Vec::with_capacity(24);
+                l4.extend_from_slice(&sport.to_be_bytes());
+                l4.extend_from_slice(&dport.to_be_bytes());
+                l4.extend_from_slice(&(8u16 + 64u16).to_be_bytes());
+                l4.extend_from_slice(&0x1234u16.to_be_bytes());
+                l4.extend_from_slice(&[0x5Au8; 16]);
+                l4
+            }
+            6 => {
+                // Minimal 20-byte TCP SYN header + 8 bytes payload.
+                let mut l4 = vec![0u8; 28];
+                l4[0..2].copy_from_slice(&sport.to_be_bytes());
+                l4[2..4].copy_from_slice(&dport.to_be_bytes());
+                l4[12] = 0x50; // data offset = 5 (20 bytes)
+                l4[13] = 0x02; // SYN
+                l4[14..16].copy_from_slice(&65535u16.to_be_bytes());
+                l4[16..18].copy_from_slice(&0x5678u16.to_be_bytes());
+                l4[20..28].fill(0xA5);
+                l4
+            }
+            _ => panic!("unsupported proto {l4_proto}"),
+        }
+    }
+
+    #[test]
+    fn tc_nat6_non_initial_fragments_skip_l4_csum_and_preserve_mac_and_flow_label() {
+        let src = lan_host();
+        let dst = remote();
+        let wan_npt_src = Ipv6Addr::from_str("2409:8888:6666:4f25::200").unwrap();
+        let prefix_len: u8 = 60;
+
+        for (idx, l4_proto) in [17u8, 6u8].into_iter().enumerate() {
+            let mut builder = TcNat6SkelBuilder::default();
+            let pin_root =
+                crate::tests::isolated_pin_root(&format!("nat-v6-tc-frag-noninit-{l4_proto}"));
+            builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+            let mut open_object = MaybeUninit::uninit();
+            let mut open_skel = builder.open(&mut open_object).unwrap();
+            {
+                let rodata = open_skel.maps.rodata_data.as_deref_mut().unwrap();
+                rodata.wan_ro_prefix6.b = crate::stages::nat6::wan_ro_prefix6(Some(wan_ip()));
+                rodata.wan_ro_npt_mask = crate::maps::wan::compute_npt_mask(prefix_len);
+            }
+            let skel = open_skel.load().unwrap();
+
+            let frag_id = 0x1020_3040 + idx as u32;
+            let first_eg = build_ipv6_fragment(
+                src,
+                dst,
+                l4_proto,
+                frag_id,
+                0,
+                true,
+                &build_first_frag_l4_payload(l4_proto, CLIENT_PORT, 443),
+            );
+            let mut ctx = TestSkb { ifindex: IFINDEX, ..Default::default() };
+            let mut out1 = vec![0u8; first_eg.len()];
+            let r1 = skel
+                .progs
+                .tc_nat_wan_egress_v6
+                .test_run(ProgramInput {
+                    data_in: Some(&first_eg),
+                    context_in: Some(ctx.as_mut_bytes()),
+                    data_out: Some(&mut out1),
+                    ..Default::default()
+                })
+                .expect("egress first frag failed");
+            assert_eq!(r1.return_value as i32, -1);
+            assert_eq!(&out1[22..30], &PREFIX60_WAN_NPT_PREFIX);
+
+            // Second (non-initial) egress fragment: must rewrite only src prefix bytes 22..30,
+            // leaving Ethernet MACs (0..14), IPv6 Flow Label (14..18), and payload untouched.
+            let non_init_payload = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            let second_eg =
+                build_ipv6_fragment(src, dst, l4_proto, frag_id, 8, false, &non_init_payload);
+            let mut out2 = vec![0u8; second_eg.len()];
+            let r2 = skel
+                .progs
+                .tc_nat_wan_egress_v6
+                .test_run(ProgramInput {
+                    data_in: Some(&second_eg),
+                    context_in: Some(ctx.as_mut_bytes()),
+                    data_out: Some(&mut out2),
+                    ..Default::default()
+                })
+                .expect("egress non-initial frag failed");
+            assert_eq!(r2.return_value as i32, -1, "egress non-initial frag must pass");
+            assert_eq!(&out2[0..14], &second_eg[0..14], "Ethernet MACs must not be corrupted");
+            assert_eq!(&out2[14..22], &second_eg[14..22], "IPv6 Flow Label must not be corrupted");
+            assert_eq!(&out2[22..30], &PREFIX60_WAN_NPT_PREFIX, "src prefix must be translated");
+            assert_eq!(&out2[30..], &second_eg[30..], "src suffix, dst, frag hdr, payload intact");
+
+            // Now test ingress fragmented reply matching the established CT.
+            let in_frag_id = 0x5060_7080 + idx as u32;
+            let first_in = build_ipv6_fragment(
+                dst,
+                wan_npt_src,
+                l4_proto,
+                in_frag_id,
+                0,
+                true,
+                &build_first_frag_l4_payload(l4_proto, 443, CLIENT_PORT),
+            );
+            let mut out_in1 = vec![0u8; first_in.len()];
+            let ri1 = skel
+                .progs
+                .tc_nat_wan_ingress_v6
+                .test_run(ProgramInput {
+                    data_in: Some(&first_in),
+                    context_in: Some(ctx.as_mut_bytes()),
+                    data_out: Some(&mut out_in1),
+                    ..Default::default()
+                })
+                .expect("ingress first frag failed");
+            assert_eq!(ri1.return_value as i32, 0);
+            assert_eq!(&out_in1[38..46], &src.octets()[..8]);
+
+            let second_in = build_ipv6_fragment(
+                dst,
+                wan_npt_src,
+                l4_proto,
+                in_frag_id,
+                8,
+                false,
+                &non_init_payload,
+            );
+            let mut out_in2 = vec![0u8; second_in.len()];
+            let ri2 = skel
+                .progs
+                .tc_nat_wan_ingress_v6
+                .test_run(ProgramInput {
+                    data_in: Some(&second_in),
+                    context_in: Some(ctx.as_mut_bytes()),
+                    data_out: Some(&mut out_in2),
+                    ..Default::default()
+                })
+                .expect("ingress non-initial frag failed");
+            assert_eq!(ri2.return_value as i32, 0, "ingress non-initial frag must pass");
+            assert_eq!(&out_in2[0..14], &second_in[0..14], "Ethernet MACs must not be corrupted");
+            assert_eq!(
+                &out_in2[14..38],
+                &second_in[14..38],
+                "Flow Label and src IP must stay intact"
+            );
+            assert_eq!(&out_in2[38..46], &src.octets()[..8], "dst prefix must be restored");
+            assert_eq!(&out_in2[46..], &second_in[46..], "dst suffix, frag hdr, payload intact");
+        }
+    }
 }
