@@ -77,8 +77,21 @@ int test_route_v6_set_cache_in_wan(struct __sk_buff *skb) {
     if (ret != TC_ACT_OK) {
         return ret;
     }
+    route6_ensure_l4_ports_tc(skb, current_l3_offset, &context);
 
     return route6_set_cache_in_wan(&context, current_l3_offset, skb->ifindex, tc_cb_chain(skb));
+}
+
+SEC("tc")
+int test_route_v4_set_cache_in_wan(struct __sk_buff *skb) {
+    struct route4_context context = {0};
+    int ret = read_route4_context(skb, &context);
+    if (ret != TC_ACT_OK) {
+        return ret;
+    }
+    route4_ensure_l4_ports_tc(skb, current_l3_offset, &context);
+
+    return route4_set_cache_in_wan(&context, current_l3_offset, skb->ifindex, tc_cb_chain(skb));
 }
 
 SEC("tc")

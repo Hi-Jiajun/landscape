@@ -626,72 +626,95 @@ static __always_inline int route6_redirect_by_cached_target(struct __sk_buff *sk
     return bpf_redirect_neigh(target->ifindex, &param, sizeof(param), 0);
 }
 
+static __always_inline int route6_redirect_wan_hit(struct __sk_buff *skb,
+                                                   const u32 current_l3_offset,
+                                                   const struct route6_cache_key *search_key,
+                                                   u32 target_ifindex, bool target_has_mac,
+                                                   u16 link_chain_id) {
+    struct wan_ip_info_key wan_search_key = {0};
+    wan_search_key.ifindex = target_ifindex;
+    wan_search_key.l3_protocol = LANDSCAPE_IPV6_TYPE;
+
+    struct wan_ip_info_value *wan_ip_info = bpf_map_lookup_elem(&wan_ip_binding, &wan_search_key);
+    if (wan_ip_info == NULL) {
+        return TC_ACT_OK;
+    }
+
+    if (tc_exceeds_target_mtu(skb, current_l3_offset, target_ifindex)) {
+        return TC_ACT_UNSPEC;
+    }
+    tc_cb_mark_forwarded(skb, link_chain_id);
+
+    if (!target_has_mac) {
+        return bpf_redirect(target_ifindex, 0);
+    }
+
+    struct mac_key_v6 mac_key = {0};
+    COPY_ADDR_FROM(mac_key.addr.in6_u.u6_addr8, search_key->remote_addr.in6_u.u6_addr8);
+    struct mac_value_v6 *mac_value = bpf_map_lookup_elem(&ip_mac_v6, &mac_key);
+    if (mac_value) {
+        if (!bpf_skb_store_bytes(skb, 0, &mac_value->mac, 14, 0)) {
+            return bpf_redirect(target_ifindex, 0);
+        }
+    } else {
+        COPY_ADDR_FROM(mac_key.addr.in6_u.u6_addr8, wan_ip_info->gateway.in6_u.u6_addr8);
+        mac_value = bpf_map_lookup_elem(&ip_mac_v6, &mac_key);
+        if (mac_value) {
+            if (!bpf_skb_store_bytes(skb, 0, &mac_value->mac, 14, 0)) {
+                return bpf_redirect(target_ifindex, 0);
+            }
+        }
+    }
+
+    struct bpf_redir_neigh param;
+    param.nh_family = AF_INET6;
+    COPY_ADDR_FROM(param.ipv6_nh, wan_ip_info->gateway.in6_u.u6_addr8);
+    return bpf_redirect_neigh(target_ifindex, &param, sizeof(param), 0);
+}
+
 static __always_inline int route6_search_cache_in_lan(struct __sk_buff *skb,
                                                       const u32 current_l3_offset,
                                                       struct route6_context *context,
                                                       u32 *flow_mark) {
-    int ret = 0;
-    u32 key = WAN_CACHE;
     struct route6_cache_key search_key = {0};
-    struct mac_key_v6 mac_key = {0};
-    struct mac_value_v6 *mac_value = NULL;
     struct route6_cache_value *target = NULL;
 
     __builtin_memcpy(search_key.local_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(search_key.remote_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
 
-    // Fist WAN
+    // 1) 5-tuple static-NAT WAN return-path pin (orthogonal to 2-tuple LAN_CACHE).
+    u32 pin_slot = WAN_PIN_CACHE;
+    void *wan_pin = bpf_map_lookup_elem(&rt6_conn_map, &pin_slot);
+    if (wan_pin) {
+        route6_ensure_l4_ports_tc(skb, current_l3_offset, context);
+        if (context->has_ports) {
+            struct route6_conn_key pin_key = {
+                .saddr = context->saddr,
+                .daddr = context->daddr,
+                .sport = context->sport,
+                .dport = context->dport,
+                .l4_proto = context->l4_protocol,
+            };
+            struct route_conn_value *pin = bpf_map_lookup_elem(wan_pin, &pin_key);
+            if (pin) {
+                int pin_ret = route6_redirect_wan_hit(
+                    skb, current_l3_offset, &search_key, pin->ifindex,
+                    wan_pin_has_mac(pin->mark_value) != 0, wan_pin_link_chain_id(pin->mark_value));
+                if (pin_ret != TC_ACT_OK) return pin_ret;
+            }
+        }
+    }
+
+    // 2) 2-tuple WAN_CACHE fallback (portless protocols such as ICMPv6/ESP/GRE).
+    u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
     if (wan_cache) {
         target = bpf_map_lookup_elem(wan_cache, &search_key);
         if (target) {
-            struct wan_ip_info_key wan_search_key = {0};
-            wan_search_key.ifindex = target->ifindex;
-            wan_search_key.l3_protocol = LANDSCAPE_IPV6_TYPE;
-
-            struct wan_ip_info_value *wan_ip_info =
-                bpf_map_lookup_elem(&wan_ip_binding, &wan_search_key);
-            if (wan_ip_info != NULL) {
-                if (tc_exceeds_target_mtu(skb, current_l3_offset, target->ifindex)) {
-                    return TC_ACT_UNSPEC;
-                }
-                bool target_has_mac = target->has_mac;
-                tc_cb_mark_forwarded(skb, target->link_chain_id);
-
-                // struct mac_key_v6 search_mac_key = {0};
-                // COPY_ADDR_FROM(search_mac_key.addr.in6_u.u6_addr32,
-                // wan_ip_info->gateway.in6_u.u6_addr32);
-
-                if (!target_has_mac) {
-                    return bpf_redirect(target->ifindex, 0);
-                } else {
-                    COPY_ADDR_FROM(mac_key.addr.in6_u.u6_addr8,
-                                   search_key.remote_addr.in6_u.u6_addr8);
-                    mac_value = bpf_map_lookup_elem(&ip_mac_v6, &mac_key);
-                    if (mac_value) {
-                        if (!bpf_skb_store_bytes(skb, 0, &mac_value->mac, 14, 0)) {
-                            return bpf_redirect(target->ifindex, 0);
-                        }
-                    } else {
-                        COPY_ADDR_FROM(mac_key.addr.in6_u.u6_addr8,
-                                       wan_ip_info->gateway.in6_u.u6_addr8);
-                        mac_value = bpf_map_lookup_elem(&ip_mac_v6, &mac_key);
-                        if (mac_value) {
-                            if (!bpf_skb_store_bytes(skb, 0, &mac_value->mac, 14, 0)) {
-                                return bpf_redirect(target->ifindex, 0);
-                            }
-                        }
-                    }
-                }
-
-                struct bpf_redir_neigh param;
-
-                param.nh_family = AF_INET6;
-
-                COPY_ADDR_FROM(param.ipv6_nh, wan_ip_info->gateway.in6_u.u6_addr8);
-                ret = bpf_redirect_neigh(target->ifindex, &param, sizeof(param), 0);
-                return ret;
-            }
+            int wan_ret =
+                route6_redirect_wan_hit(skb, current_l3_offset, &search_key, target->ifindex,
+                                        target->has_mac != 0, target->link_chain_id);
+            if (wan_ret != TC_ACT_OK) return wan_ret;
         }
     }
 
@@ -753,11 +776,47 @@ static __always_inline int route6_search_cache_in_lan(struct __sk_buff *skb,
 static __always_inline int route6_set_cache_in_wan(const struct route6_context *context,
                                                    u32 current_l3_offset, u32 ifindex,
                                                    u32 link_chain_id) {
+    u8 xdp_able = xdp_redirect_target_able(ifindex) ? 1 : 0;
+    u8 has_mac = current_l3_offset > 0 ? 1 : 0;
+
+    // Prefer 5-tuple WAN_PIN_CACHE for TCP/UDP so static-NATv6 inbound traffic is
+    // strictly isolated by 5-tuple and can never hijack outbound LAN_CACHE flows.
+    if (context->has_ports) {
+        u32 pin_slot = WAN_PIN_CACHE;
+        void *wan_pin = bpf_map_lookup_elem(&rt6_conn_map, &pin_slot);
+        if (wan_pin) {
+            struct route6_conn_key pin_key = {
+                .saddr = context->daddr,
+                .daddr = context->saddr,
+                .sport = context->dport,
+                .dport = context->sport,
+                .l4_proto = context->l4_protocol,
+            };
+            struct route_conn_value pin_val = {
+                .mark_value = wan_pin_pack_meta((u16)link_chain_id, has_mac, xdp_able),
+                .ifindex = ifindex,
+            };
+            bpf_map_update_elem(wan_pin, &pin_key, &pin_val, BPF_ANY);
+            return TC_ACT_OK;
+        }
+    }
+
     struct route6_cache_key search_key = {0};
     struct route6_cache_value *target = NULL;
 
     __builtin_memcpy(search_key.local_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(search_key.remote_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
+
+    // Guard 2-tuple fallback: never hijack a LAN_CACHE entry belonging to a
+    // Docker proxy or non-default flow policy (mark_value != 0).
+    u32 lan_key = LAN_CACHE;
+    void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &lan_key);
+    if (lan_cache) {
+        struct route6_cache_value *lan_target = bpf_map_lookup_elem(lan_cache, &search_key);
+        if (lan_target && (lan_target->is_docker || lan_target->mark_value != 0)) {
+            return TC_ACT_OK;
+        }
+    }
 
     u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
@@ -765,25 +824,17 @@ static __always_inline int route6_set_cache_in_wan(const struct route6_context *
         target = bpf_map_lookup_elem(wan_cache, &search_key);
         if (target) {
             target->ifindex = ifindex;
-            target->has_mac = current_l3_offset > 0;
-            target->xdp_redirect_able = xdp_redirect_target_able(ifindex) ? 1 : 0;
+            target->has_mac = has_mac;
+            target->xdp_redirect_able = xdp_able;
             target->link_chain_id = link_chain_id;
         } else {
             struct route6_cache_value new_target_cache = {0};
             new_target_cache.ifindex = ifindex;
-            new_target_cache.has_mac = current_l3_offset > 0;
-            new_target_cache.xdp_redirect_able = xdp_redirect_target_able(ifindex) ? 1 : 0;
+            new_target_cache.has_mac = has_mac;
+            new_target_cache.xdp_redirect_able = xdp_able;
             new_target_cache.link_chain_id = link_chain_id;
             bpf_map_update_elem(wan_cache, &search_key, &new_target_cache, BPF_ANY);
         }
-
-        // if (context->l3_protocol == LANDSCAPE_IPV4_TYPE) {
-        //     ld_from_wan_log("cache %pI4 -> %pI4", search_key.local_addr.in6_u.u6_addr8,
-        //                  search_key.remote_addr.in6_u.u6_addr8);
-        // } else {
-        //     ld_from_wan_log("cache %pI6 -> %pI6", search_key.local_addr.in6_u.u6_addr8,
-        //                  search_key.remote_addr.in6_u.u6_addr8);
-        // }
     } else {
         ld_from_wan_log("could not find wan_cache: %d", key);
     }

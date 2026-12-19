@@ -33,8 +33,8 @@ const ROUTE_CACHE_MAX_ENTRIES: u32 = 65536;
 /// Outer ARRAY_OF_MAPS capacity (indexed by cache type WAN/LAN).
 const ROUTE_CACHE_OUTER_ENTRIES: u32 = 4;
 /// Outer ARRAY_OF_MAPS capacity for `rt4/6_conn_map`:
-/// slot 0 (`CONN_PIN_CACHE`) + slot 1 (`L4_VERDICT_CACHE`).
-const ROUTE_CONN_OUTER_ENTRIES: u32 = 2;
+/// slot 0 (`CONN_PIN_CACHE`) + slot 1 (`L4_VERDICT_CACHE`) + slot 2 (`WAN_PIN_CACHE`).
+const ROUTE_CONN_OUTER_ENTRIES: u32 = 3;
 
 /// Pin 文件名 = C map 符号名（见 `route4_lan.h` / `route4_slot.h` 等）。
 pub(crate) const RT_FLOW_MODE_MAP_PIN: &str = "rt_flow_mode_map";
@@ -336,6 +336,16 @@ pub fn init_route_conn_inner_map(rt4_conn_path: &Path, rt6_conn_path: &Path) {
         rt6_conn_path,
         "rt6_l4_verdict".into(),
         cache::L4_VERDICT_CACHE,
+    );
+    cache::create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
+        rt4_conn_path,
+        "rt4_wan_pin".into(),
+        cache::WAN_PIN_CACHE,
+    );
+    cache::create_inner_map_generic::<_, Route6ConnKey, RouteConnValue>(
+        rt6_conn_path,
+        "rt6_wan_pin".into(),
+        cache::WAN_PIN_CACHE,
     );
 }
 

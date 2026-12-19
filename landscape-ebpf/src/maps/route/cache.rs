@@ -15,11 +15,13 @@ use crate::maps::route::types::{
 /// (`rt4/6_cache_map` is an ARRAY_OF_MAPS indexed by cache type).
 pub(crate) const WAN_CACHE: u32 = 0;
 pub(crate) const LAN_CACHE: u32 = 1;
-/// Outer slots of `rt4/6_conn_map` (`ARRAY_OF_MAPS`, 2 entries):
+/// Outer slots of `rt4/6_conn_map` (`ARRAY_OF_MAPS`, 3 entries):
 /// - `CONN_PIN_CACHE (0)`: FiveTuple connection-pinning LRU (preserved across WAN weight/failback changes)
 /// - `L4_VERDICT_CACHE (1)`: DstIp 5-tuple verdict LRU for flows with L4 port rules (flushed with `LAN_CACHE`)
+/// - `WAN_PIN_CACHE (2)`: 5-tuple static-NAT WAN return-path pin LRU (flushed with `WAN_CACHE`)
 pub(crate) const CONN_PIN_CACHE: u32 = 0;
 pub(crate) const L4_VERDICT_CACHE: u32 = 1;
+pub(crate) const WAN_PIN_CACHE: u32 = 2;
 
 const DNS_MATCH_MAX_ENTRIES: u32 = 65536;
 
@@ -153,12 +155,13 @@ pub(crate) fn recreate_route_wan_cache_inner_map_with_outer_maps<T, U>(
     recreate_route_wan_cache_inner_map_impl(rt4_cache_map, rt6_cache_map);
 }
 
-/// Recreate the 2-tuple WAN return-path cache inner maps (`WAN_CACHE`, slot 0)
-/// for both IPv4 and IPv6.
+/// Recreate the WAN return-path cache inner maps for both IPv4 and IPv6:
+/// both the 2-tuple fallback (`rt4/6_cache_map[WAN_CACHE]`, slot 0) and the
+/// 5-tuple static-NAT return pin (`rt4/6_conn_map[WAN_PIN_CACHE]`, slot 2).
 ///
 /// Called on static NAT updates, WAN route removal/failover, WAN link unhealthy
 /// transitions, and explicit manual cache resets. The outer `ARRAY_OF_MAPS`
-/// atomically swaps the inner map fd under kernel RCU and drops the userspace
+/// atomically swaps each inner map fd under kernel RCU and drops the userspace
 /// `MapHandle` fd immediately after `update()`, preventing fd leaks.
 pub fn recreate_route_wan_cache_inner_map(paths: &LandscapeMapPath) {
     let _guard = lock_route_cache_recreate();
@@ -171,6 +174,16 @@ pub fn recreate_route_wan_cache_inner_map(paths: &LandscapeMapPath) {
         &paths.rt6_cache_map,
         "rt6_cache_wan".into(),
         WAN_CACHE,
+    );
+    create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
+        &paths.rt4_conn_map,
+        "rt4_wan_pin".into(),
+        WAN_PIN_CACHE,
+    );
+    create_inner_map_generic::<_, Route6ConnKey, RouteConnValue>(
+        &paths.rt6_conn_map,
+        "rt6_wan_pin".into(),
+        WAN_PIN_CACHE,
     );
 }
 
@@ -287,6 +300,11 @@ pub fn recreate_route_all_caches(paths: &LandscapeMapPath) {
             "rt4_l4_verdict".into(),
             L4_VERDICT_CACHE,
         );
+        create_inner_map_generic_with_outer::<_, Route4ConnKey, RouteConnValue>(
+            &rt4_conn_map,
+            "rt4_wan_pin".into(),
+            WAN_PIN_CACHE,
+        );
     } else {
         tracing::error!("open pinned rt4_conn_map failed, skip v4 conn cache reset");
     }
@@ -301,6 +319,11 @@ pub fn recreate_route_all_caches(paths: &LandscapeMapPath) {
             &rt6_conn_map,
             "rt6_l4_verdict".into(),
             L4_VERDICT_CACHE,
+        );
+        create_inner_map_generic_with_outer::<_, Route6ConnKey, RouteConnValue>(
+            &rt6_conn_map,
+            "rt6_wan_pin".into(),
+            WAN_PIN_CACHE,
         );
     } else {
         tracing::error!("open pinned rt6_conn_map failed, skip v6 conn cache reset");

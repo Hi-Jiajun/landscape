@@ -210,30 +210,56 @@ static __always_inline int xdp_route6_lan_redirect_check_in_wan(struct xdp_md *c
 static __always_inline void xdp_route4_set_cache_in_wan(struct xdp_md *ctx,
                                                         const struct route4_context *context,
                                                         u32 link_chain_id) {
+    u8 xdp_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+
+    if (context->has_ports) {
+        u32 pin_slot = WAN_PIN_CACHE;
+        void *wan_pin = bpf_map_lookup_elem(&rt4_conn_map, &pin_slot);
+        if (wan_pin) {
+            struct route4_conn_key pin_key = {
+                .saddr = context->daddr,
+                .daddr = context->saddr,
+                .sport = context->dport,
+                .dport = context->sport,
+                .l4_proto = context->l4_protocol,
+            };
+            struct route_conn_value pin_val = {
+                .mark_value = wan_pin_pack_meta((u16)link_chain_id, 1, xdp_able),
+                .ifindex = ctx->ingress_ifindex,
+            };
+            bpf_map_update_elem(wan_pin, &pin_key, &pin_val, BPF_ANY);
+            return;
+        }
+    }
+
     struct route4_cache_key cache_key = {
         .local_addr = context->daddr,
         .remote_addr = context->saddr,
     };
+
+    u32 lan_key = LAN_CACHE;
+    void *lan_cache = bpf_map_lookup_elem(&rt4_cache_map, &lan_key);
+    if (lan_cache) {
+        struct route4_cache_value *lan_target = bpf_map_lookup_elem(lan_cache, &cache_key);
+        if (lan_target && (lan_target->is_docker || lan_target->mark_value != 0)) {
+            return;
+        }
+    }
 
     u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
     if (wan_cache) {
         struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &cache_key);
         if (target) {
-            // bpf_printk("[wan_cache_w] v4 UPDATE local=%pI4 remote=%pI4 ifindex=%u old_if=%u",
-            //            &cache_key.local_addr, &cache_key.remote_addr, ctx->ingress_ifindex,
-            //            target->ifindex);
             target->ifindex = ctx->ingress_ifindex;
             target->has_mac = 1;
-            target->xdp_redirect_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+            target->xdp_redirect_able = xdp_able;
             target->link_chain_id = link_chain_id;
         } else {
-            // bpf_printk("[wan_cache_w] v4 NEW local=%pI4 remote=%pI4 ifindex=%u has_mac=1",
-            //            &cache_key.local_addr, &cache_key.remote_addr, ctx->ingress_ifindex);
             struct route4_cache_value new_target = {};
             new_target.has_mac = 1;
             new_target.ifindex = ctx->ingress_ifindex;
-            new_target.xdp_redirect_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+            new_target.xdp_redirect_able = xdp_able;
             new_target.link_chain_id = link_chain_id;
             bpf_map_update_elem(wan_cache, &cache_key, &new_target, BPF_ANY);
         }
@@ -243,29 +269,55 @@ static __always_inline void xdp_route4_set_cache_in_wan(struct xdp_md *ctx,
 static __always_inline void xdp_route6_set_cache_in_wan(struct xdp_md *ctx,
                                                         const struct route6_context *context,
                                                         u32 link_chain_id) {
+    u8 xdp_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+
+    if (context->has_ports) {
+        u32 pin_slot = WAN_PIN_CACHE;
+        void *wan_pin = bpf_map_lookup_elem(&rt6_conn_map, &pin_slot);
+        if (wan_pin) {
+            struct route6_conn_key pin_key = {
+                .saddr = context->daddr,
+                .daddr = context->saddr,
+                .sport = context->dport,
+                .dport = context->sport,
+                .l4_proto = context->l4_protocol,
+            };
+            struct route_conn_value pin_val = {
+                .mark_value = wan_pin_pack_meta((u16)link_chain_id, 1, xdp_able),
+                .ifindex = ctx->ingress_ifindex,
+            };
+            bpf_map_update_elem(wan_pin, &pin_key, &pin_val, BPF_ANY);
+            return;
+        }
+    }
+
     struct route6_cache_key cache_key = {};
     __builtin_memcpy(cache_key.local_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(cache_key.remote_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
+
+    u32 lan_key = LAN_CACHE;
+    void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &lan_key);
+    if (lan_cache) {
+        struct route6_cache_value *lan_target = bpf_map_lookup_elem(lan_cache, &cache_key);
+        if (lan_target && (lan_target->is_docker || lan_target->mark_value != 0)) {
+            return;
+        }
+    }
 
     u32 key = WAN_CACHE;
     void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
     if (wan_cache) {
         struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &cache_key);
         if (target) {
-            // bpf_printk("[wan_cache_w] v6 UPDATE local=%pI6c remote=%pI6c ifindex=%u old_if=%u",
-            //            &cache_key.local_addr, &cache_key.remote_addr, ctx->ingress_ifindex,
-            //            target->ifindex);
             target->ifindex = ctx->ingress_ifindex;
             target->has_mac = 1;
-            target->xdp_redirect_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+            target->xdp_redirect_able = xdp_able;
             target->link_chain_id = link_chain_id;
         } else {
-            // bpf_printk("[wan_cache_w] v6 NEW local=%pI6c remote=%pI6c ifindex=%u has_mac=1",
-            //            &cache_key.local_addr, &cache_key.remote_addr, ctx->ingress_ifindex);
             struct route6_cache_value new_target = {};
             new_target.has_mac = 1;
             new_target.ifindex = ctx->ingress_ifindex;
-            new_target.xdp_redirect_able = xdp_redirect_target_able(ctx->ingress_ifindex) ? 1 : 0;
+            new_target.xdp_redirect_able = xdp_able;
             new_target.link_chain_id = link_chain_id;
             bpf_map_update_elem(wan_cache, &cache_key, &new_target, BPF_ANY);
         }
@@ -295,9 +347,12 @@ int xdp_wan_route_ingress(struct xdp_md *ctx) {
         ret = xdp_route4_is_current_wan_packet(ctx, &context);
         if (ret) return ret;
         xdp_get_meta(ctx, &meta);
+        if (get_cache_mask(meta.mark) == INGRESS_STATIC_MARK) {
+            route4_ensure_l4_ports_xdp(ctx, sizeof(struct ethhdr), &context);
+        }
 
         ret = xdp_route4_lan_redirect_check_in_wan(ctx, &context, &meta);
-        if (ret && (ret != XDP_PASS || meta.mark == XDP_HANDOFF_TC_REDIRECT_MAGIC)) {
+        if (ret == XDP_REDIRECT || (ret == XDP_PASS && xdp_has_tc_redirect_meta(ctx))) {
             if (get_cache_mask(meta.mark) == INGRESS_STATIC_MARK) {
                 xdp_route4_set_cache_in_wan(ctx, &context, meta.target_chain_id);
             }
@@ -314,8 +369,11 @@ int xdp_wan_route_ingress(struct xdp_md *ctx) {
         ret = xdp_route6_is_current_wan_packet(ctx, &context);
         if (ret) return ret;
         xdp_get_meta(ctx, &meta);
+        if (get_cache_mask(meta.mark) == INGRESS_STATIC_MARK) {
+            route6_ensure_l4_ports_xdp(ctx, sizeof(struct ethhdr), &context);
+        }
         ret = xdp_route6_lan_redirect_check_in_wan(ctx, &context, &meta);
-        if (ret && (ret != XDP_PASS || meta.mark == XDP_HANDOFF_TC_REDIRECT_MAGIC)) {
+        if (ret == XDP_REDIRECT || (ret == XDP_PASS && xdp_has_tc_redirect_meta(ctx))) {
             if (get_cache_mask(meta.mark) == INGRESS_STATIC_MARK) {
                 xdp_route6_set_cache_in_wan(ctx, &context, meta.target_chain_id);
             }

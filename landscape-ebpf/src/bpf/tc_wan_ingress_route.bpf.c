@@ -56,6 +56,10 @@ int tc_route4_wan_ingress(struct __sk_buff *skb) {
         return ret;
     }
 
+    if (get_cache_mask(skb->mark) == INGRESS_STATIC_MARK) {
+        route4_ensure_l4_ports_tc(skb, l3, &context);
+    }
+
     ret = tc_route4_lan_redirect_check_in_wan(skb, l3, &context, false);
     if (ret == TC_ACT_REDIRECT) {
         u8 mark = get_cache_mask(skb->mark);
@@ -92,6 +96,10 @@ int tc_route6_wan_ingress(struct __sk_buff *skb) {
     if (ret != TC_ACT_OK) {
         ld_from_wan_log("route6_is_current_wan_packet: %pI6", context.daddr.in6_u.u6_addr8);
         return ret;
+    }
+
+    if (get_cache_mask(skb->mark) == INGRESS_STATIC_MARK) {
+        route6_ensure_l4_ports_tc(skb, l3, &context);
     }
 
     ret = tc_route6_lan_redirect_check_in_wan(skb, l3, &context, false);

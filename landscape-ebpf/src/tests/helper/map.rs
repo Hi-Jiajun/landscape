@@ -12,7 +12,9 @@ use crate::maps::{
     Route4LanInfo, Route4LanKey, Route6CacheKey, Route6CacheValue, Route6ConnKey, Route6LanInfo,
     Route6LanKey, RouteConnValue,
     flow::types::FlowMatchKey,
-    route::cache::{CONN_PIN_CACHE, L4_VERDICT_CACHE, create_inner_map_generic_with_outer},
+    route::cache::{
+        CONN_PIN_CACHE, L4_VERDICT_CACHE, WAN_PIN_CACHE, create_inner_map_generic_with_outer,
+    },
 };
 
 pub(crate) use crate::maps::route::cache::{LAN_CACHE, WAN_CACHE};
@@ -100,6 +102,70 @@ pub(crate) fn create_route6_cache_inner_map<T: MapCore>(outer_map: &T, cache_ind
     lookup_inner_map_id(outer_map, cache_index);
 }
 
+pub(crate) fn create_route4_wan_pin_inner_map<T: MapCore>(outer_map: &T) {
+    create_inner_map_generic_with_outer::<_, Route4ConnKey, RouteConnValue>(
+        outer_map,
+        "route_test_rt4_wan_pin".to_string(),
+        WAN_PIN_CACHE,
+    );
+    lookup_inner_map_id(outer_map, WAN_PIN_CACHE);
+}
+
+pub(crate) fn create_route6_wan_pin_inner_map<T: MapCore>(outer_map: &T) {
+    create_inner_map_generic_with_outer::<_, Route6ConnKey, RouteConnValue>(
+        outer_map,
+        "route_test_rt6_wan_pin".to_string(),
+        WAN_PIN_CACHE,
+    );
+    lookup_inner_map_id(outer_map, WAN_PIN_CACHE);
+}
+
+pub(crate) fn lookup_rt4_wan_pin<T: MapCore>(
+    outer_map: &T,
+    saddr: Ipv4Addr,
+    daddr: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    l4_proto: u8,
+) -> Option<RouteConnValue> {
+    let inner = lookup_inner_map(outer_map, WAN_PIN_CACHE);
+    let key = Route4ConnKey {
+        saddr: saddr.to_bits().to_be(),
+        daddr: daddr.to_bits().to_be(),
+        sport: sport.to_be(),
+        dport: dport.to_be(),
+        l4_proto,
+        _pad: [0; 3],
+    };
+    inner
+        .lookup(as_bytes(&key), MapFlags::ANY)
+        .expect("lookup route v4 wan pin")
+        .map(|bytes| read_unaligned::<RouteConnValue>(&bytes))
+}
+
+pub(crate) fn lookup_rt6_wan_pin<T: MapCore>(
+    outer_map: &T,
+    saddr: Ipv6Addr,
+    daddr: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    l4_proto: u8,
+) -> Option<RouteConnValue> {
+    let inner = lookup_inner_map(outer_map, WAN_PIN_CACHE);
+    let key = Route6ConnKey {
+        saddr: saddr.to_bits().to_be_bytes(),
+        daddr: daddr.to_bits().to_be_bytes(),
+        sport: sport.to_be(),
+        dport: dport.to_be(),
+        l4_proto,
+        _pad: [0; 3],
+    };
+    inner
+        .lookup(as_bytes(&key), MapFlags::ANY)
+        .expect("lookup route v6 wan pin")
+        .map(|bytes| read_unaligned::<RouteConnValue>(&bytes))
+}
+
 pub(crate) fn create_route4_conn_inner_map<T: MapCore>(outer_map: &T) {
     create_inner_map_generic_with_outer::<_, Route4ConnKey, RouteConnValue>(
         outer_map,
@@ -113,6 +179,7 @@ pub(crate) fn create_route4_conn_inner_map<T: MapCore>(outer_map: &T) {
         L4_VERDICT_CACHE,
     );
     lookup_inner_map_id(outer_map, L4_VERDICT_CACHE);
+    create_route4_wan_pin_inner_map(outer_map);
 }
 
 pub(crate) fn create_route6_conn_inner_map<T: MapCore>(outer_map: &T) {
@@ -128,6 +195,7 @@ pub(crate) fn create_route6_conn_inner_map<T: MapCore>(outer_map: &T) {
         L4_VERDICT_CACHE,
     );
     lookup_inner_map_id(outer_map, L4_VERDICT_CACHE);
+    create_route6_wan_pin_inner_map(outer_map);
 }
 
 pub(crate) fn make_rt6_cache_key(local: Ipv6Addr, remote: Ipv6Addr) -> Route6CacheKey {
