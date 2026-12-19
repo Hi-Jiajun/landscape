@@ -58,41 +58,24 @@ static __always_inline void route4_ensure_l4_ports_tc(struct __sk_buff *skb, u32
 
     if (l3_offset > 64U) return;
 
-    char *data = (char *)skb_data(skb);
-    char *data_end = (char *)skb_data_end(skb);
-    struct iphdr *iph = (struct iphdr *)(data + l3_offset);
-    if ((char *)(iph + 1) > data_end) {
-        u32 need = l3_offset + sizeof(struct iphdr);
-        if (need > skb->len || bpf_skb_pull_data(skb, need) != 0) return;
-        data = (char *)skb_data(skb);
-        data_end = (char *)skb_data_end(skb);
-        iph = (struct iphdr *)(data + l3_offset);
-        if ((char *)(iph + 1) > data_end) return;
-    }
+    struct iphdr iph;
+    if (bpf_skb_load_bytes(skb, l3_offset, &iph, sizeof(iph)) < 0) return;
 
-    u8 proto = iph->protocol;
+    u8 proto = iph.protocol;
     context->l4_protocol = proto;
-    u32 ihl = ((u32)iph->ihl) * 4U;
+    u32 ihl = ((u32)iph.ihl) * 4U;
     if (ihl < sizeof(struct iphdr) || ihl > 60U) return;
-    if ((bpf_ntohs(iph->frag_off) & 0x1FFFU) != 0) return;
+    if ((bpf_ntohs(iph.frag_off) & 0x1FFFU) != 0) return;
     if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return;
 
     u32 l4_off = l3_offset + ihl;
-    barrier_var(l4_off);
     if (l4_off > 128U) return;
 
-    char *p = data + l4_off;
-    if (p + 4 > data_end) {
-        u32 need = l4_off + 4U;
-        if (need > skb->len || bpf_skb_pull_data(skb, need) != 0) return;
-        data = (char *)skb_data(skb);
-        data_end = (char *)skb_data_end(skb);
-        p = data + l4_off;
-        if (p + 4 > data_end) return;
-    }
+    __be16 ports[2];
+    if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) < 0) return;
 
-    __builtin_memcpy(&context->sport, p, 2);
-    __builtin_memcpy(&context->dport, p + 2, 2);
+    context->sport = ports[0];
+    context->dport = ports[1];
     context->has_ports = 1;
 }
 

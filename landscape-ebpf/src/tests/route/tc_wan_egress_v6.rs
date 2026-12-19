@@ -423,7 +423,10 @@ fn wan6_egress_entry_bridged_container_keep_going_runs_flow_verdict() {
     let (ret, _out, mark, forwarded, chain_id) = run_wan6_egress_entry(&skel, &pkt, &mut ctx);
 
     assert_eq!(ret, RET_REDIRECT);
-    assert_eq!(mark, nat1_keep_going);
+    // FlowMark::from(KeepGoing) clears the low flow_id byte on encode, while
+    // route6_flow_verdict() stamps the resolved flow_id (2) back into the mark
+    // alongside the allow_reuse_port (NAT1) bit from flow6_ip_map[2].
+    assert_eq!(mark, nat1_keep_going | 2);
     assert_eq!(forwarded, 1);
     assert_eq!(chain_id, 13);
 }
