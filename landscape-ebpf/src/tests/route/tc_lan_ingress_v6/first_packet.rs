@@ -900,8 +900,19 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
     assert_eq!(ret, RET_REDIRECT, "1492B-segment IPv6 UDP GSO fits PPPoE MTU");
     assert_eq!(forwarded, 1);
 
-    // IPv6 TCP GSO on 1492B WAN vs custom 1400B WAN.
+    // IPv6 TCP GSO on 1492B WAN vs custom 1400B WAN (exact segment length, no blind 8B shrink).
     let tcp_gso = build_v6_tcp_l3(200);
+    let mut tcp_1492 = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1432,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel, &tcp_gso, &mut tcp_1492);
+    assert_eq!(ret, RET_REDIRECT, "MSS-clamped 1492B IPv6 TCP GSO fits 1492B WAN fast-path");
+    assert_eq!(forwarded, 1);
+
     let mut tcp_1500 = TestSkb {
         ifindex: LOOPBACK_IFINDEX,
         ingress_ifindex,
@@ -909,8 +920,23 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
         gso_size: 1440,
         ..Default::default()
     };
-    let (ret, _out, _mark, forwarded) = run_lan6_ingress(&skel, &tcp_gso, &mut tcp_1500);
-    assert_eq!(ret, RET_REDIRECT, "1500B IPv6 TCP GSO fits 1492B PPPoE after 8B shrink");
+    let (ret, out, _mark, forwarded) = run_lan6_ingress(&skel, &tcp_gso, &mut tcp_1500);
+    assert_eq!(ret, RET_UNSPEC, "1500B IPv6 TCP GSO exceeds 1492B dev->mtu and falls back to PMTU");
+    assert_eq!(out, tcp_gso);
+    assert_eq!(forwarded, 0);
+
+    // Linux GSO with gso_segs == 0 && gso_size > 0 on a 1500B superpacket.
+    let tcp6_super_1500 = build_v6_tcp_l3(1500);
+    let mut tcp6_gso0_ok = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 0,
+        gso_size: 1432,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) =
+        run_lan6_ingress(&skel, &tcp6_super_1500, &mut tcp6_gso0_ok);
+    assert_eq!(ret, RET_REDIRECT, "IPv6 gso_segs==0 with fitting gso_size=1432 stays fast-path");
     assert_eq!(forwarded, 1);
 
     load_skel!("tc-lan6-pmtu-custom-1400", skel_custom);
@@ -929,12 +955,24 @@ fn lan6_ingress_oversized_packet_for_vlan_pppoe_mtu_falls_back_to_kernel_stack()
         ifindex: LOOPBACK_IFINDEX,
         ingress_ifindex,
         gso_segs: 2,
-        gso_size: 1440,
+        gso_size: 1348,
         ..Default::default()
     };
     let (ret, out, _mark, forwarded) =
         run_lan6_ingress(&skel_custom, &tcp_gso, &mut tcp_custom_over);
-    assert_eq!(ret, RET_UNSPEC, "custom IPv6 MTU 1400 must fall back 1492B post-shrink TCP GSO");
+    assert_eq!(ret, RET_UNSPEC, "MTU 1400 WAN must fall back 1408B IPv6 TCP GSO");
     assert_eq!(out, tcp_gso);
     assert_eq!(forwarded, 0);
+
+    let mut tcp_custom_ok = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1340,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) =
+        run_lan6_ingress(&skel_custom, &tcp_gso, &mut tcp_custom_ok);
+    assert_eq!(ret, RET_REDIRECT, "exact 1400B IPv6 TCP GSO fits custom MTU 1400");
+    assert_eq!(forwarded, 1);
 }

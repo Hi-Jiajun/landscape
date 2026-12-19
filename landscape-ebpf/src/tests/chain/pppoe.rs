@@ -424,4 +424,40 @@ fn pppoe_egress_rejects_oversized_udp_gso_and_custom_mtu_tcp_gso() {
         r6.return_value as i32, TC_ACT_SHOT,
         "custom eff_mtu=1480 must reject IPv6 TCP GSO whose post-8B-shrink segment is 1492B"
     );
+
+    // Valid Linux GSO with gso_segs == 0 && gso_size > 0 (superpacket len > 1480B)
+    // must be evaluated per-segment rather than rejected as an oversized non-GSO frame.
+    let super_tcp_pkt = build_ipv4_udp_l3_len(1500);
+    let mut gso0_over_ctx = TestSkb { gso_segs: 0, gso_size: 1460, ..Default::default() };
+    let mut gso0_out = vec![0u8; super_tcp_pkt.len() + 8];
+    let r_gso0_over = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&super_tcp_pkt),
+            data_out: Some(&mut gso0_out),
+            context_in: Some(gso0_over_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        r_gso0_over.return_value as i32, TC_ACT_SHOT,
+        "gso_segs==0 oversized UDP GSO (20+8+1460=1488 > 1480) must fail-closed"
+    );
+
+    let mut gso0_ok_ctx = TestSkb { gso_segs: 0, gso_size: 1452, ..Default::default() };
+    let r_gso0_ok = skel
+        .progs
+        .tc_pppoe_wan_egress_v4
+        .test_run(ProgramInput {
+            data_in: Some(&super_tcp_pkt),
+            data_out: Some(&mut gso0_out),
+            context_in: Some(gso0_ok_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        r_gso0_ok.return_value as i32, -1,
+        "gso_segs==0 fitting UDP GSO (20+8+1452=1480 <= 1480) must encapsulate cleanly"
+    );
 }

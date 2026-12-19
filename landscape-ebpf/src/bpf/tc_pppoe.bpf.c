@@ -105,7 +105,8 @@ static __always_inline int tc_pppoe_encap(struct __sk_buff *skb, bool is_v6) {
     if (eff_mtu > PPPOE_INNER_MTU) eff_mtu = PPPOE_INNER_MTU;
     __u32 max_inner_eth_len = (__u32)sizeof(struct ethhdr) + eff_mtu;
 
-    if (skb->gso_segs <= 1 && skb->len > max_inner_eth_len) return TC_ACT_SHOT;
+    bool is_gso = skb->gso_segs > 1 || skb->gso_size > 0;
+    if (!is_gso && skb->len > max_inner_eth_len) return TC_ACT_SHOT;
 
     __u8 l4_proto = 0;
     __u32 l4_off = 0;
@@ -117,7 +118,7 @@ static __always_inline int tc_pppoe_encap(struct __sk_buff *skb, bool is_v6) {
     // Non-TCP GSO (SKB_GSO_UDP_L4) requires BPF_F_ADJ_ROOM_FIXED_GSO (otherwise -ENOTSUPP),
     // which keeps gso_size unchanged; reject superpackets whose per-segment size would
     // exceed the configured PPPoE inner MTU after adding the 8B PPPoE header.
-    if (skb->gso_segs > 1) {
+    if (is_gso) {
         if (l4_proto == IPPROTO_TCP) {
             __u8 tcp_doff_byte = 0;
             if (bpf_skb_load_bytes(skb, l4_off + 12U, &tcp_doff_byte, 1) < 0) return TC_ACT_SHOT;

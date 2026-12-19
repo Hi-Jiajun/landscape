@@ -47,14 +47,15 @@ static __always_inline u16 route_flow_mark_vlan_id(u32 mark_value) {
  *      carry `skb->len == l3_len`, which would compare against `dev->mtu + 14`
  *      and miss 1493..1500B packets completely.
  *
- * GSO (`skb->gso_segs > 1`):
- *   - Non-TCP GSO (e.g. `SKB_GSO_UDP_L4`) keeps `gso_size` fixed across PPPoE
- *     encap (`BPF_F_ADJ_ROOM_FIXED_GSO`); check both `BPF_MTU_CHK_SEGS` and
- *     per-segment L3 length so oversized UDP GSO falls back to the kernel
- *     stack instead of hitting silent `TC_ACT_SHOT` at `tc_pppoe`.
- *   - TCP GSO shrinks `gso_size` by 8B in `bpf_skb_pppoe_encap(..., flags=0)`,
- *     so standard 1500B TCP GSO fits a 1492B PPPoE WAN; check post-shrink
- *     segment L3 length so custom `dev->mtu < 1492` also falls back cleanly.
+ * GSO (`skb->gso_segs > 1 || skb->gso_size > 0`):
+ *   - Run `bpf_check_mtu(..., BPF_MTU_CHK_SEGS)` for kernel-level GSO segment
+ *     validation (`skb_gso_validate_network_len`) plus exact per-segment L3
+ *     length check (`l3_hdr_len + l4_hdr_len + skb->gso_size > mtu_len`) across
+ *     both TCP and non-TCP (e.g. `SKB_GSO_UDP_L4`) without assuming a PPPoE
+ *     8-byte shrink on arbitrary WAN interfaces (preventing an 8-byte MTU
+ *     over-allowance on non-PPPoE reduced-MTU WANs while still fast-pathing
+ *     MSS-clamped 1492B PPPoE TCP GSO and cleanly triggering kernel PMTU for
+ *     oversized segments).
  *
  * Non-existent synthetic test ifindexes return `ret < 0` (`-ENODEV`) and keep
  * redirecting normally. When true, the caller returns `TC_ACT_UNSPEC` BEFORE
@@ -69,10 +70,19 @@ static __always_inline bool tc_exceeds_target_mtu(struct __sk_buff *skb, u32 cur
     long ret = bpf_check_mtu(skb, target_ifindex, &mtu_len, 0, 0);
     if (ret < 0 || mtu_len == 0) return false;
 
-    if (likely(skb->gso_segs <= 1)) {
+    bool is_gso = skb->gso_segs > 1 || skb->gso_size > 0;
+    if (likely(!is_gso)) {
         if (skb->len <= current_l3_offset) return false;
         return (skb->len - current_l3_offset) > mtu_len;
     }
+
+    u32 seg_mtu = 0;
+    long seg_ret = bpf_check_mtu(skb, target_ifindex, &seg_mtu, 0, BPF_MTU_CHK_SEGS);
+    if (seg_ret == BPF_MTU_CHK_RET_SEGS_TOOBIG || seg_ret == BPF_MTU_CHK_RET_FRAG_NEEDED) {
+        return true;
+    }
+
+    if (skb->gso_size == 0) return true;
 
     u8 l4_proto = 0;
     u32 l3_hdr_len = 0;
@@ -105,24 +115,17 @@ static __always_inline bool tc_exceeds_target_mtu(struct __sk_buff *skb, u32 cur
         }
     }
 
+    u32 l4_hdr_len = 0;
     if (l4_proto == IPPROTO_TCP) {
         u8 tcp_doff_byte = 0;
         if (bpf_skb_load_bytes(skb, current_l3_offset + l3_hdr_len + 12U, &tcp_doff_byte, 1) < 0)
             return true;
-        u32 tcp_hdr_len = ((u32)(tcp_doff_byte >> 4)) * 4U;
-        if (tcp_hdr_len < sizeof(struct tcphdr)) return true;
-        if (skb->gso_size <= 8U) return true;
-        u32 post_shrink_gso = skb->gso_size - 8U;
-        return (l3_hdr_len + tcp_hdr_len + post_shrink_gso) > mtu_len;
+        l4_hdr_len = ((u32)(tcp_doff_byte >> 4)) * 4U;
+        if (l4_hdr_len < sizeof(struct tcphdr)) return true;
+    } else if (l4_proto == IPPROTO_UDP) {
+        l4_hdr_len = (u32)sizeof(struct udphdr);
     }
 
-    u32 seg_mtu = 0;
-    long seg_ret = bpf_check_mtu(skb, target_ifindex, &seg_mtu, 0, BPF_MTU_CHK_SEGS);
-    if (seg_ret == BPF_MTU_CHK_RET_SEGS_TOOBIG || seg_ret == BPF_MTU_CHK_RET_FRAG_NEEDED) {
-        return true;
-    }
-    u32 l4_hdr_len = (l4_proto == IPPROTO_UDP) ? (u32)sizeof(struct udphdr) : 0U;
-    if (skb->gso_size == 0) return true;
     return (l3_hdr_len + l4_hdr_len + skb->gso_size) > mtu_len;
 }
 

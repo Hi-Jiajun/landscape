@@ -934,8 +934,21 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
     assert_eq!(ret, RET_REDIRECT, "1492B-segment IPv4 UDP GSO fits PPPoE MTU");
     assert_eq!(forwarded, 1);
 
-    // TCP GSO (gso_segs=2, gso_size=1460 -> 20+20+1460-8 = 1492): fits 1492B PPPoE WAN fast-path.
+    // TCP GSO on 1492B WAN: MSS-clamped 1492B segment (gso_size=1452 -> 20+20+1452=1492)
+    // stays fast-path, while un-clamped 1500B segment (gso_size=1460 -> 1500 > 1492)
+    // falls back to kernel PMTU (avoiding a blind 8B over-allowance on non-PPPoE WANs).
     let tcp_gso_pkt = build_tcp_l3(200);
+    let mut tcp_gso_1492_ctx = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 2,
+        gso_size: 1452,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_gso_pkt, &mut tcp_gso_1492_ctx);
+    assert_eq!(ret, RET_REDIRECT, "MSS-clamped 1492B TCP GSO fits 1492B WAN fast-path");
+    assert_eq!(forwarded, 1);
+
     let mut tcp_gso_1500_ctx = TestSkb {
         ifindex: LOOPBACK_IFINDEX,
         ingress_ifindex,
@@ -943,12 +956,43 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
         gso_size: 1460,
         ..Default::default()
     };
-    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_gso_pkt, &mut tcp_gso_1500_ctx);
-    assert_eq!(ret, RET_REDIRECT, "standard 1500B TCP GSO fits 1492B PPPoE after 8B shrink");
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_gso_pkt, &mut tcp_gso_1500_ctx);
+    assert_eq!(
+        ret, RET_UNSPEC,
+        "1500B TCP GSO exceeds 1492B dev->mtu and falls back to kernel PMTU"
+    );
+    assert_eq!(out, tcp_gso_pkt);
+    assert_eq!(forwarded, 0);
+
+    // Linux GSO with gso_segs == 0 && gso_size > 0 on a 1500B superpacket must be
+    // evaluated per-segment rather than treated as an oversized non-GSO frame.
+    let tcp_super_1500 = build_tcp_l3(1500);
+    let mut tcp_gso0_ok = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 0,
+        gso_size: 1452,
+        ..Default::default()
+    };
+    let (ret, _out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_super_1500, &mut tcp_gso0_ok);
+    assert_eq!(ret, RET_REDIRECT, "gso_segs==0 with fitting gso_size=1452 must stay fast-path");
     assert_eq!(forwarded, 1);
 
-    // Custom WAN MTU 1400 < 1492: 1500B TCP GSO (post-shrink 1492B > 1400B) MUST fall back,
-    // while 1408B TCP GSO (gso_size=1368 -> post-shrink 1400B <= 1400B) stays fast-path.
+    let mut tcp_gso0_over = TestSkb {
+        ifindex: LOOPBACK_IFINDEX,
+        ingress_ifindex,
+        gso_segs: 0,
+        gso_size: 1460,
+        ..Default::default()
+    };
+    let (ret, out, _mark, forwarded) = run_lan_ingress(&skel, &tcp_super_1500, &mut tcp_gso0_over);
+    assert_eq!(ret, RET_UNSPEC, "gso_segs==0 with oversized gso_size=1460 must fall back");
+    assert_eq!(out, tcp_super_1500);
+    assert_eq!(forwarded, 0);
+
+    // Custom / non-PPPoE WAN MTU 1400: 1408B TCP GSO (gso_size=1368 -> 20+20+1368=1408 > 1400)
+    // MUST fall back (never slipping through via a PPPoE-only 8B shrink assumption),
+    // while 1400B TCP GSO (gso_size=1360 -> 1400 <= 1400) stays fast-path.
     load_skel!("tc-lan-pmtu-custom-1400", skel_custom);
     create_route4_cache_inner_map(&skel_custom.maps.rt4_cache_map, LAN_CACHE);
     seed_flow_rule_under(&skel_custom, 0, remote_wan_addr(), FLOW_REDIRECT_MARK);
@@ -965,12 +1009,12 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
         ifindex: LOOPBACK_IFINDEX,
         ingress_ifindex,
         gso_segs: 2,
-        gso_size: 1460,
+        gso_size: 1368,
         ..Default::default()
     };
     let (ret, out, _mark, forwarded) =
         run_lan_ingress(&skel_custom, &tcp_gso_pkt, &mut tcp_gso_custom_over);
-    assert_eq!(ret, RET_UNSPEC, "custom MTU 1400 must fall back 1492B post-shrink TCP GSO");
+    assert_eq!(ret, RET_UNSPEC, "MTU 1400 WAN must fall back 1408B TCP GSO (no blind 8B shrink)");
     assert_eq!(out, tcp_gso_pkt);
     assert_eq!(forwarded, 0);
 
@@ -978,12 +1022,12 @@ fn lan_ingress_oversized_non_tcp_packet_for_pppoe_mtu_falls_back_to_kernel_stack
         ifindex: LOOPBACK_IFINDEX,
         ingress_ifindex,
         gso_segs: 2,
-        gso_size: 1368,
+        gso_size: 1360,
         ..Default::default()
     };
     let (ret, _out, _mark, forwarded) =
         run_lan_ingress(&skel_custom, &tcp_gso_pkt, &mut tcp_gso_custom_ok);
-    assert_eq!(ret, RET_REDIRECT, "post-shrink 1400B TCP GSO fits custom MTU 1400");
+    assert_eq!(ret, RET_REDIRECT, "exact 1400B TCP GSO fits custom MTU 1400");
     assert_eq!(forwarded, 1);
 
     // 802.1Q VLAN WAN subinterface (hard_header_len = 18, MTU = 1492):
