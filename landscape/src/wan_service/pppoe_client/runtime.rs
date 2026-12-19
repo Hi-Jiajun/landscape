@@ -35,13 +35,13 @@ use super::{
 
 pub(crate) const DEFAULT_REDIAL_BACKOFF_BASE_SECS: u64 = 5;
 pub(crate) const DEFAULT_REDIAL_BACKOFF_MAX_SECS: u64 = 5 * 60;
-pub(crate) const EXPLICIT_REDIAL_BACKOFF_MAX_SECS: u64 = 30 * 60;
 
 /// Compute bounded exponential redial backoff for `retry_count` (1-indexed).
 ///
 /// - When `base_override` is `None`: `5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 300s`.
 /// - When `base_override` is `Some(base)`: `base * 2^(retry_count - 1)` capped at
-///   `max(30 minutes, base)` (so `Some(0)` stays 0 s and test overrides stay fast).
+///   `max(300 s, base)` (so `Some(5)` matches the default 300 s ceiling, `Some(0)`
+///   stays 0 s, and bases > 300 s are never shrunk below themselves).
 pub(crate) fn compute_redial_backoff(base_override: Option<u64>, retry_count: u64) -> Duration {
     if retry_count == 0 {
         return Duration::ZERO;
@@ -49,7 +49,7 @@ pub(crate) fn compute_redial_backoff(base_override: Option<u64>, retry_count: u6
     let shift = retry_count.saturating_sub(1).min(63) as u32;
     let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
     let (base, cap) = match base_override {
-        Some(base) => (base, EXPLICIT_REDIAL_BACKOFF_MAX_SECS.max(base)),
+        Some(base) => (base, DEFAULT_REDIAL_BACKOFF_MAX_SECS.max(base)),
         None => (DEFAULT_REDIAL_BACKOFF_BASE_SECS, DEFAULT_REDIAL_BACKOFF_MAX_SECS),
     };
     Duration::from_secs(base.saturating_mul(factor).min(cap))
@@ -62,8 +62,16 @@ pub(crate) enum BackoffWaitOutcome {
     Stopped,
 }
 
-/// Wait for redial backoff, waking immediately on a fresh carrier-recovery
-/// transition (`LOWER_UP`) or service cancellation.
+/// Lock the carrier-recovery sequence baseline right before a dial attempt
+/// (`lcp::run`) starts, so any `LOWER_UP` transition occurring during the dial
+/// window remains unread and wakes `wait_redial_backoff` immediately.
+pub(crate) fn mark_dial_attempt_carrier_baseline(carrier_wake: &mut watch::Receiver<u64>) {
+    let _ = carrier_wake.borrow_and_update();
+}
+
+/// Wait for redial backoff, waking immediately on a carrier-recovery
+/// transition (`LOWER_UP`) observed since the last dial baseline (or arriving
+/// during sleep) or on service cancellation.
 pub(crate) async fn wait_redial_backoff(
     delay: Duration,
     carrier_wake: &mut watch::Receiver<u64>,
@@ -72,9 +80,6 @@ pub(crate) async fn wait_redial_backoff(
     if stop_token.is_cancelled() {
         return BackoffWaitOutcome::Stopped;
     }
-    // Discard any carrier-recovery signal observed before entering backoff so
-    // only a fresh transition arriving while we are sleeping wakes us early.
-    let _ = carrier_wake.borrow_and_update();
 
     let carrier_recovered = async {
         if carrier_wake.changed().await.is_err() {
@@ -141,17 +146,65 @@ fn extract_carrier_up(link: &LinkMessage) -> bool {
         .unwrap_or(true)
 }
 
-/// Spawn a lightweight `RTMGRP_LINK` watcher bound to `stop_token` that signals
-/// `watch::Receiver<u64>` whenever `ifindex` transitions from carrier-down to
-/// carrier-up (`LOWER_UP`). Degrades gracefully to timer-only backoff if
-/// netlink cannot be opened.
-fn spawn_carrier_recovery_watcher(
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// RAII handle for the background `RTMGRP_LINK` carrier-recovery watcher.
+/// Dropping this guard deterministically cancels its child token (closing the
+/// netlink socket and aborting `conn_task`) even when `run` exits via a fatal
+/// error, external future cancellation, or panic.
+pub(crate) struct CarrierRecoveryWatcher {
+    rx: watch::Receiver<u64>,
+    _cancel_guard: tokio_util::sync::DropGuard,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CarrierRecoveryWatcher {
+    pub(crate) fn receiver_mut(&mut self) -> &mut watch::Receiver<u64> {
+        &mut self.rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_drop_guard_and_task(
+        self,
+    ) -> (tokio_util::sync::DropGuard, tokio::task::JoinHandle<()>) {
+        // Prevent Drop from aborting `task` directly so tests can verify
+        // cooperative cancellation via DropGuard alone.
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: we take ownership of each field once and never drop `this`.
+        unsafe {
+            let _rx = std::ptr::read(&this.rx);
+            let guard = std::ptr::read(&this._cancel_guard);
+            let task = std::ptr::read(&this.task);
+            (guard, task)
+        }
+    }
+}
+
+impl Drop for CarrierRecoveryWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Spawn a lightweight `RTMGRP_LINK` watcher bound to a child of `stop_token`
+/// with a `DropGuard` that signals `watch::Receiver<u64>` whenever `ifindex`
+/// transitions from carrier-down to carrier-up (`LOWER_UP`). Degrades
+/// gracefully to timer-only backoff if netlink cannot be opened.
+pub(crate) fn spawn_carrier_recovery_watcher(
     ifindex: u32,
     iface_name: String,
-    stop_token: CancellationToken,
-) -> watch::Receiver<u64> {
+    stop_token: &CancellationToken,
+) -> CarrierRecoveryWatcher {
     let (tx, rx) = watch::channel(0u64);
-    tokio::spawn(async move {
+    let watcher_token = stop_token.child_token();
+    let cancel_guard = watcher_token.clone().drop_guard();
+    let task = tokio::spawn(async move {
         let Ok((mut connection, handle, mut messages)) = create_connection_with_messages() else {
             tracing::debug!(
                 iface_name = %iface_name,
@@ -172,13 +225,12 @@ fn spawn_carrier_recovery_watcher(
             return;
         }
 
-        let conn_task = tokio::spawn(connection);
+        let _conn_guard = AbortOnDrop(tokio::spawn(connection));
 
         let mut initial_links = handle.link().get().match_index(ifindex).execute();
         let initial_carrier_up = tokio::select! {
             biased;
-            _ = stop_token.cancelled() => {
-                conn_task.abort();
+            _ = watcher_token.cancelled() => {
                 return;
             }
             res = initial_links.try_next() => {
@@ -193,7 +245,7 @@ fn spawn_carrier_recovery_watcher(
         loop {
             tokio::select! {
                 biased;
-                _ = stop_token.cancelled() => break,
+                _ = watcher_token.cancelled() => break,
                 item = messages.next() => {
                     let Some((message, _)) = item else { break };
                     if tracker.observe_message(&message) {
@@ -207,10 +259,8 @@ fn spawn_carrier_recovery_watcher(
                 }
             }
         }
-
-        conn_task.abort();
     });
-    rx
+    CarrierRecoveryWatcher { rx, _cancel_guard: cancel_guard, task }
 }
 
 async fn shutdown_session(
@@ -260,8 +310,8 @@ pub async fn run(
     let mut immediate_redial = false;
     let mut session_handle: Option<SessionHandle> = None;
     let stop_token = status_rx.stop_token();
-    let mut carrier_wake =
-        spawn_carrier_recovery_watcher(config.index, config.iface_name.clone(), stop_token.clone());
+    let mut carrier_watcher =
+        spawn_carrier_recovery_watcher(config.index, config.iface_name.clone(), &stop_token);
 
     loop {
         if retry_count > 0 && !(immediate_redial && retry_count == 1) {
@@ -273,7 +323,7 @@ pub async fn run(
                     retry_in_secs: delay.as_secs(),
                 }),
             );
-            match wait_redial_backoff(delay, &mut carrier_wake, &stop_token).await {
+            match wait_redial_backoff(delay, carrier_watcher.receiver_mut(), &stop_token).await {
                 BackoffWaitOutcome::Elapsed => {}
                 BackoffWaitOutcome::CarrierRecovered => {
                     tracing::info!(
@@ -321,6 +371,10 @@ pub async fn run(
         }
 
         swap_if_changed(&v4_runtime, V4Runtime::Pppoe(PppoeRuntime::Dialing));
+        // Lock the carrier sequence baseline before starting the 18s dial round so
+        // any LOWER_UP recovery observed during lcp::run is never discarded when
+        // transitioning into wait_redial_backoff.
+        mark_dial_attempt_carrier_baseline(carrier_watcher.receiver_mut());
         let lcp_result = match super::lcp::run(&config, &mut tx, &mut rx, &status_rx).await {
             Ok(r) => {
                 retry_count = 0;
@@ -956,17 +1010,22 @@ mod tests {
         assert_eq!(compute_redial_backoff(Some(0), 1), Duration::ZERO);
         assert_eq!(compute_redial_backoff(Some(0), 50), Duration::ZERO);
 
+        // Explicit Some(5) aligns identically with default None (300 s ceiling, no 6x regression).
+        let five_sec: Vec<u64> =
+            (1..=9).map(|attempt| compute_redial_backoff(Some(5), attempt).as_secs()).collect();
+        assert_eq!(five_sec, vec![5, 10, 20, 40, 80, 160, 300, 300, 300]);
+
         let one_sec: Vec<u64> =
-            (1..=12).map(|attempt| compute_redial_backoff(Some(1), attempt).as_secs()).collect();
-        assert_eq!(one_sec, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800]);
+            (1..=11).map(|attempt| compute_redial_backoff(Some(1), attempt).as_secs()).collect();
+        assert_eq!(one_sec, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
 
         let fifteen_sec: Vec<u64> =
-            (1..=9).map(|attempt| compute_redial_backoff(Some(15), attempt).as_secs()).collect();
-        assert_eq!(fifteen_sec, vec![15, 30, 60, 120, 240, 480, 960, 1800, 1800]);
+            (1..=7).map(|attempt| compute_redial_backoff(Some(15), attempt).as_secs()).collect();
+        assert_eq!(fifteen_sec, vec![15, 30, 60, 120, 240, 300, 300]);
 
-        // An explicit base larger than the 30-minute default cap is not shrunk below itself.
-        assert_eq!(compute_redial_backoff(Some(3600), 1).as_secs(), 3600);
-        assert_eq!(compute_redial_backoff(Some(3600), 5).as_secs(), 3600);
+        // An explicit base larger than the 300 s default cap is not shrunk below itself.
+        assert_eq!(compute_redial_backoff(Some(600), 1).as_secs(), 600);
+        assert_eq!(compute_redial_backoff(Some(600), 5).as_secs(), 600);
     }
 
     fn link_msg(

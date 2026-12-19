@@ -52,9 +52,10 @@ pub struct PPPoEClientConfig {
     /// `None` uses bounded exponential backoff starting at 5 s and capped at
     /// 300 s (5 s -> 10 s -> 20 s -> 40 s -> 80 s -> 160 s -> 300 s); an
     /// explicit `Some(base)` uses bounded exponential backoff starting at
-    /// `base` and capped at `max(30 minutes, base)`. Physical carrier recovery
-    /// (`LOWER_UP`) interrupts an active backoff wait immediately. Tests use a
-    /// smaller value to speed up reconnect scenarios.
+    /// `base` and capped at `max(300 s, base)`. Physical carrier recovery
+    /// (`LOWER_UP`) interrupts an active backoff wait (or a backoff entered
+    /// after a failed dial during which carrier recovered) immediately. Tests
+    /// use a smaller value to speed up reconnect scenarios.
     pub redial_backoff_base_secs: Option<u64>,
 }
 

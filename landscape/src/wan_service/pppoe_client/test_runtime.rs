@@ -932,16 +932,48 @@ async fn backoff_wait_wakes_immediately_on_carrier_recovery() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn backoff_wait_ignores_stale_carrier_signal_before_sleep() {
-    use super::runtime::{BackoffWaitOutcome, wait_redial_backoff};
+async fn backoff_wait_wakes_immediately_when_carrier_recovered_during_dial_window() {
+    use super::runtime::{
+        BackoffWaitOutcome, mark_dial_attempt_carrier_baseline, wait_redial_backoff,
+    };
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
 
     let (tx, mut rx) = watch::channel(0u64);
     let stop = CancellationToken::new();
 
-    // Signal fires before backoff begins; must not cause an immediate zero-delay wake.
+    // Lock baseline right before the 18s dial attempt starts.
+    mark_dial_attempt_carrier_baseline(&mut rx);
+
+    // Physical carrier recovers mid-dial (before lcp::run finishes and backoff begins).
     tx.send_modify(|n| *n += 1);
+
+    let start = tokio::time::Instant::now();
+    let outcome = wait_redial_backoff(Duration::from_secs(300), &mut rx, &stop).await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        outcome,
+        BackoffWaitOutcome::CarrierRecovered,
+        "LOWER_UP during the dial window must not be lost when entering backoff"
+    );
+    assert_eq!(elapsed, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_wait_ignores_stale_carrier_signal_seen_before_dial_start() {
+    use super::runtime::{
+        BackoffWaitOutcome, mark_dial_attempt_carrier_baseline, wait_redial_backoff,
+    };
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    let (tx, mut rx) = watch::channel(0u64);
+    let stop = CancellationToken::new();
+
+    // Stale signal fired before the dial attempt started; locking baseline consumes it.
+    tx.send_modify(|n| *n += 1);
+    mark_dial_attempt_carrier_baseline(&mut rx);
 
     let start = tokio::time::Instant::now();
     let outcome = wait_redial_backoff(Duration::from_secs(5), &mut rx, &stop).await;
@@ -949,6 +981,34 @@ async fn backoff_wait_ignores_stale_carrier_signal_before_sleep() {
 
     assert_eq!(outcome, BackoffWaitOutcome::Elapsed);
     assert_eq!(elapsed, Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn carrier_recovery_watcher_exits_deterministically_on_drop_and_cancel() {
+    use super::runtime::spawn_carrier_recovery_watcher;
+    use tokio_util::sync::CancellationToken;
+
+    // 1) Dropping the DropGuard (e.g. fatal exit / panic / future drop) cancels the child
+    //    token and terminates the watcher task even if parent stop_token stays uncancelled.
+    let parent_stop = CancellationToken::new();
+    let watcher = spawn_carrier_recovery_watcher(1, "lo".into(), &parent_stop);
+    let (drop_guard, task) = watcher.into_drop_guard_and_task();
+    drop(drop_guard);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("watcher task must exit promptly when DropGuard drops")
+        .expect("watcher task must not panic");
+    assert!(!parent_stop.is_cancelled());
+
+    // 2) Cancelling parent stop_token also terminates the watcher task cooperatively.
+    let stop2 = CancellationToken::new();
+    let watcher2 = spawn_carrier_recovery_watcher(1, "lo".into(), &stop2);
+    let (_guard2, task2) = watcher2.into_drop_guard_and_task();
+    stop2.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task2)
+        .await
+        .expect("watcher task must exit promptly when stop_token is cancelled")
+        .expect("watcher task must not panic");
 }
 
 #[tokio::test(start_paused = true)]
