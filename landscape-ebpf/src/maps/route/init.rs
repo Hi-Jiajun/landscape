@@ -199,8 +199,9 @@ pub(crate) const EACH_V6_CONN: InnerMapSpec = InnerMapSpec {
     map_flags: 0,
 };
 
-/// `rt4_conn_map`: `BPF_MAP_TYPE_ARRAY_OF_MAPS`, key `u32`, 2 entries
-/// (`CONN_PIN_CACHE` slot 0, `L4_VERDICT_CACHE` slot 1), inner `rt4_each_conn`.
+/// `rt4_conn_map`: `BPF_MAP_TYPE_ARRAY_OF_MAPS`, key `u32`, 3 entries
+/// (`CONN_PIN_CACHE` slot 0, `L4_VERDICT_CACHE` slot 1, `WAN_PIN_CACHE` slot 2),
+/// inner `rt4_each_conn`.
 pub(crate) const RT4_CONN_MAP_SPEC: MapCreateSpec = MapCreateSpec {
     map_type: MapType::ArrayOfMaps,
     name: RT4_CONN_MAP_PIN,
@@ -211,8 +212,9 @@ pub(crate) const RT4_CONN_MAP_SPEC: MapCreateSpec = MapCreateSpec {
     inner: Some(EACH_V4_CONN),
 };
 
-/// `rt6_conn_map`: `BPF_MAP_TYPE_ARRAY_OF_MAPS`, key `u32`, 2 entries
-/// (`CONN_PIN_CACHE` slot 0, `L4_VERDICT_CACHE` slot 1), inner `rt6_each_conn`.
+/// `rt6_conn_map`: `BPF_MAP_TYPE_ARRAY_OF_MAPS`, key `u32`, 3 entries
+/// (`CONN_PIN_CACHE` slot 0, `L4_VERDICT_CACHE` slot 1, `WAN_PIN_CACHE` slot 2),
+/// inner `rt6_each_conn`.
 pub(crate) const RT6_CONN_MAP_SPEC: MapCreateSpec = MapCreateSpec {
     map_type: MapType::ArrayOfMaps,
     name: RT6_CONN_MAP_PIN,
@@ -314,8 +316,9 @@ pub fn init_route_lan_cache_inner_map(rt4_cache_path: &Path, rt6_cache_path: &Pa
     );
 }
 
-/// Startup population of the 5-tuple connection-pinning (`CONN_PIN_CACHE`, slot 0)
-/// and L4 verdict (`L4_VERDICT_CACHE`, slot 1) inner maps.
+/// Startup population of the 5-tuple connection-pinning (`CONN_PIN_CACHE`, slot 0),
+/// L4 verdict (`L4_VERDICT_CACHE`, slot 1), and static-NAT WAN return-pin
+/// (`WAN_PIN_CACHE`, slot 2) inner maps.
 pub fn init_route_conn_inner_map(rt4_conn_path: &Path, rt6_conn_path: &Path) {
     cache::create_inner_map_generic::<_, Route4ConnKey, RouteConnValue>(
         rt4_conn_path,

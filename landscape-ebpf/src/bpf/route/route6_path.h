@@ -646,6 +646,12 @@ static __always_inline int route6_redirect_wan_hit(struct __sk_buff *skb,
     }
     tc_cb_mark_forwarded(skb, link_chain_id);
 
+    if (current_l3_offset == 0 && target_has_mac) {
+        if (prepend_dummy_mac_v6(skb) != 0) {
+            return TC_ACT_SHOT;
+        }
+    }
+
     if (!target_has_mac) {
         return bpf_redirect(target_ifindex, 0);
     }
@@ -706,16 +712,22 @@ static __always_inline int route6_search_cache_in_lan(struct __sk_buff *skb,
         }
     }
 
-    // 2) 2-tuple WAN_CACHE fallback (portless protocols such as ICMPv6/ESP/GRE).
+    // 2) 2-tuple WAN_CACHE fallback (portless protocols such as ICMPv6/ESP/GRE,
+    //    or legacy callers without WAN_PIN_CACHE initialized). When WAN_PIN_CACHE
+    //    is active, ported TCP/UDP flows skip 2-tuple WAN_CACHE so an inbound
+    //    ICMPv6 packet while LAN_CACHE is cold can never hijack outbound Docker/policy
+    //    TCP/UDP flows to the same remote IP.
     u32 key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (wan_cache) {
-        target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            int wan_ret =
-                route6_redirect_wan_hit(skb, current_l3_offset, &search_key, target->ifindex,
-                                        target->has_mac != 0, target->link_chain_id);
-            if (wan_ret != TC_ACT_OK) return wan_ret;
+    if (!wan_pin || !context->has_ports) {
+        void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
+        if (wan_cache) {
+            target = bpf_map_lookup_elem(wan_cache, &search_key);
+            if (target) {
+                int wan_ret =
+                    route6_redirect_wan_hit(skb, current_l3_offset, &search_key, target->ifindex,
+                                            target->has_mac != 0, target->link_chain_id);
+                if (wan_ret != TC_ACT_OK) return wan_ret;
+            }
         }
     }
 
@@ -852,11 +864,15 @@ static __always_inline int route6_set_cache_in_lan(const struct route6_context *
     __builtin_memcpy(search_key.local_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
     __builtin_memcpy(search_key.remote_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
 
-    void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (wan_cache) {
-        target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            return TC_ACT_OK;
+    u32 pin_slot = WAN_PIN_CACHE;
+    void *wan_pin = bpf_map_lookup_elem(&rt6_conn_map, &pin_slot);
+    if (!wan_pin || !context->has_ports) {
+        void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
+        if (wan_cache) {
+            target = bpf_map_lookup_elem(wan_cache, &search_key);
+            if (target) {
+                return TC_ACT_OK;
+            }
         }
     }
 

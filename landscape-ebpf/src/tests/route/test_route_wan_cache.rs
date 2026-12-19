@@ -223,7 +223,7 @@ fn wan_pin_5tuple_isolates_static_nat_return_from_docker_proxy_and_other_ports()
 
     let mut wan_ctx = TestSkb {
         ifindex: WAN_IFINDEX,
-        cb: [0x10003, 14, 0, 0, 0], // chain 3
+        cb: [0, (3 << 16) | 14, 0, 0, 0], // cb[1]: chain_id=3 (bits 16..31), l3_offset=14 (bits 0..7)
         ..Default::default()
     };
     let in_v4 = build_v4_tcp(v4_remote, v4_local, 40000, 51820);
@@ -241,6 +241,7 @@ fn wan_pin_5tuple_isolates_static_nat_return_from_docker_proxy_and_other_ports()
     let pin4 = lookup_rt4_wan_pin(&skel.maps.rt4_conn_map, v4_local, v4_remote, 51820, 40000, 6)
         .expect("5-tuple IPv4 WAN_PIN_CACHE entry must be populated");
     assert_eq!(pin4.ifindex, WAN_IFINDEX);
+    assert_eq!(pin4.mark_value & 0xFFFF, 3, "IPv4 WAN_PIN_CACHE must preserve link_chain_id=3");
     assert!(
         lookup_rt4_cache_value(&skel.maps.rt4_cache_map, WAN_CACHE, v4_local, v4_remote).is_none(),
         "TCP static-NAT ingress must NOT pollute 2-tuple WAN_CACHE"
@@ -262,13 +263,22 @@ fn wan_pin_5tuple_isolates_static_nat_return_from_docker_proxy_and_other_ports()
         lookup_rt6_wan_pin(&skel.maps.rt6_conn_map, local_addr(), remote_addr(), 51820, 40000, 6)
             .expect("5-tuple IPv6 WAN_PIN_CACHE entry must be populated");
     assert_eq!(pin6.ifindex, WAN_IFINDEX);
+    assert_eq!(pin6.mark_value & 0xFFFF, 3, "IPv6 WAN_PIN_CACHE must preserve link_chain_id=3");
     assert!(
         lookup_rt6_cache_value(&skel.maps.rt6_cache_map, WAN_CACHE, local_addr(), remote_addr())
             .is_none(),
         "TCP static-NATv6 ingress must NOT pollute 2-tuple WAN_CACHE"
     );
 
-    // Register wan_ip_binding on WAN_IFINDEX so WAN_PIN_CACHE is active in search_cache_in_lan.
+    // Register wan_ip_binding (v4 + v6) on WAN_IFINDEX so WAN_PIN_CACHE is active in search_cache_in_lan.
+    crate::maps::wan::add_wan_ip(
+        &skel.maps.wan_ip_binding,
+        WAN_IFINDEX,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+        Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+        24,
+        None,
+    );
     crate::maps::wan::add_wan_ip(
         &skel.maps.wan_ip_binding,
         WAN_IFINDEX,
@@ -278,22 +288,74 @@ fn wan_pin_5tuple_isolates_static_nat_return_from_docker_proxy_and_other_ports()
         None,
     );
 
-    // Outbound LAN->WAN reply matching exact 5-tuple (51820 -> 40000) hits WAN_PIN_CACHE.
-    let reply_v6 = build_v6_tcp(local_addr(), remote_addr(), 51820, 40000);
+    // IPv4: exact 5-tuple reply (51820 -> 40000) hits WAN_PIN_CACHE (chain 3, mark 0);
+    // different-port outbound (54321 -> 443) hits Docker LAN_CACHE (chain 0, mark=docker_mark).
+    let reply_v4 = build_v4_tcp(v4_local, v4_remote, 51820, 40000);
     let mut lan_ctx = TestSkb { ifindex: 1, ..Default::default() };
+    let mut ctx_out_v4_reply = TestSkb::default();
+    let r4_reply = skel
+        .progs
+        .test_route_v4_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&reply_v4),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(ctx_out_v4_reply.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        r4_reply.return_value as i32, 7,
+        "matching IPv4 5-tuple reply must redirect via WAN_PIN"
+    );
+    assert_eq!(ctx_out_v4_reply.cb[0] & 1, 1);
+    assert_eq!(ctx_out_v4_reply.cb[1] >> 16, 3, "matching IPv4 5-tuple must target WAN2 chain 3");
+    assert_eq!({ ctx_out_v4_reply.mark }, 0);
+
+    let other_port_v4 = build_v4_tcp(v4_local, v4_remote, 54321, 443);
+    let mut ctx_out_v4_other = TestSkb::default();
+    let r4_other = skel
+        .progs
+        .test_route_v4_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&other_port_v4),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(ctx_out_v4_other.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r4_other.return_value as i32, 7, "different-port IPv4 flow must redirect to Docker");
+    assert_eq!(ctx_out_v4_other.cb[0] & 1, 1);
+    assert_eq!(
+        ctx_out_v4_other.cb[1] >> 16,
+        0,
+        "different-port IPv4 flow must hit Docker LAN_CACHE (chain 0), NOT WAN_PIN chain 3"
+    );
+    assert_eq!(
+        { ctx_out_v4_other.mark },
+        docker_mark,
+        "different-port IPv4 flow must preserve Docker flow_mark"
+    );
+
+    // IPv6: exact 5-tuple reply (51820 -> 40000) hits WAN_PIN_CACHE (chain 3, mark 0).
+    let reply_v6 = build_v6_tcp(local_addr(), remote_addr(), 51820, 40000);
+    let mut ctx_out_v6_reply = TestSkb::default();
     let r_reply = skel
         .progs
         .test_route_v6_search_cache_in_lan
         .test_run(ProgramInput {
             data_in: Some(&reply_v6),
             context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(ctx_out_v6_reply.as_mut_bytes()),
             ..Default::default()
         })
         .unwrap();
     assert_eq!(r_reply.return_value as i32, 7, "matching 5-tuple reply must redirect via WAN_PIN");
+    assert_eq!(ctx_out_v6_reply.cb[0] & 1, 1);
+    assert_eq!(ctx_out_v6_reply.cb[1] >> 16, 3, "matching IPv6 5-tuple must target WAN2 chain 3");
+    assert_eq!({ ctx_out_v6_reply.mark }, 0);
 
     // Outbound LAN->WAN on a DIFFERENT port (54321 -> 443) to the SAME remote IP must
-    // MISS WAN_PIN_CACHE and hit LAN_CACHE (is_docker=true, VLAN pushed for flow 1)!
+    // MISS WAN_PIN_CACHE and hit Docker LAN_CACHE (chain 0, mark == docker_mark)!
     let other_port_v6 = build_v6_tcp(local_addr(), remote_addr(), 54321, 443);
     let mut ctx_out = TestSkb::default();
     let r_other = skel
@@ -307,10 +369,16 @@ fn wan_pin_5tuple_isolates_static_nat_return_from_docker_proxy_and_other_ports()
         })
         .unwrap();
     assert_eq!(r_other.return_value as i32, 7, "different-port flow must still redirect to Docker");
+    assert_eq!(ctx_out.cb[0] & 1, 1);
     assert_eq!(
-        ctx_out.cb[0] & 0x10000,
+        ctx_out.cb[1] >> 16,
         0,
-        "Docker proxy target from LAN_CACHE returns before stamping non-docker forwarded cb flag; must NOT be hijacked by WAN_PIN"
+        "different-port IPv6 flow must hit Docker LAN_CACHE (chain 0), NOT WAN_PIN chain 3"
+    );
+    assert_eq!(
+        { ctx_out.mark },
+        docker_mark,
+        "different-port IPv6 flow must preserve Docker flow_mark"
     );
 }
 
@@ -390,6 +458,334 @@ fn wan_cache_2tuple_fallback_never_hijacks_docker_or_policy_lan_cache() {
             .is_none(),
         "2-tuple fallback must refuse to overwrite Docker/policy LAN_CACHE (v6)"
     );
+}
+
+#[test]
+fn cold_lan_cache_portless_wan_cache_never_hijacks_tcp_udp_and_raw_l3_prepends_eth() {
+    // Regression test for two F-76 edge cases:
+    //   1) When LAN_CACHE is initially cold and an inbound portless ICMPv4/ICMPv6
+    //      static-NAT packet populates 2-tuple WAN_CACHE (chain 3) while WAN_PIN_CACHE
+    //      is active:
+    //      - Portless ICMP replies MUST still return via 2-tuple WAN_CACHE (chain 3);
+    //      - Subsequent outbound TCP/UDP flows (has_ports==1) to the SAME remote IP
+    //        MUST skip 2-tuple WAN_CACHE and hit Docker LAN_CACHE (chain 0, docker_mark),
+    //        never getting hijacked onto WAN2 with flow_mark=0!
+    //   2) Raw-L3 ingress (current_l3_offset == 0, e.g. WireGuard/TUN) hitting
+    //      WAN_PIN_CACHE with has_mac==1 MUST prepend a 14B Ethernet header instead
+    //      of overwriting the first 14 bytes of the IPv4/IPv6 header.
+    let pin_root = isolated_pin_root("route-cold-icmp-no-tcp-hijack");
+    let mut builder = TestRouteSkelBuilder::default();
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+    let mut open_object = MaybeUninit::uninit();
+    let skel = builder.open(&mut open_object).unwrap().load().unwrap();
+
+    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, WAN_CACHE);
+    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
+    create_route4_wan_pin_inner_map(&skel.maps.rt4_conn_map);
+    create_route6_cache_inner_map(&skel.maps.rt6_cache_map, WAN_CACHE);
+    create_route6_cache_inner_map(&skel.maps.rt6_cache_map, LAN_CACHE);
+    create_route6_wan_pin_inner_map(&skel.maps.rt6_conn_map);
+
+    let v4_local = Ipv4Addr::new(192, 168, 1, 20);
+    let v4_remote = Ipv4Addr::new(203, 0, 113, 7);
+    let docker_mark: u32 = 0x0301;
+
+    let build_icmp4 = |src: Ipv4Addr, dst: Ipv4Addr| {
+        let mut buf = Vec::new();
+        PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2])
+            .ipv4(src.octets(), dst.octets(), 64)
+            .icmpv4_echo_request(1, 1)
+            .write(&mut buf, &[1, 2, 3, 4])
+            .unwrap();
+        buf
+    };
+    let build_icmp6 = |src: Ipv6Addr, dst: Ipv6Addr| {
+        let mut buf = Vec::new();
+        PacketBuilder::ethernet2([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2])
+            .ipv6(src.octets(), dst.octets(), 64)
+            .icmpv6_echo_request(1, 1)
+            .write(&mut buf, &[1, 2, 3, 4])
+            .unwrap();
+        buf
+    };
+
+    // Step 1: LAN_CACHE is cold; inbound ICMPv4 & ICMPv6 on WAN_IFINDEX (chain 3) populate 2-tuple WAN_CACHE.
+    let mut wan_ctx = TestSkb {
+        ifindex: WAN_IFINDEX,
+        cb: [0, (3 << 16) | 14, 0, 0, 0],
+        ..Default::default()
+    };
+    let icmp4_in = build_icmp4(v4_remote, v4_local);
+    let r = skel
+        .progs
+        .test_route_v4_set_cache_in_wan
+        .test_run(ProgramInput {
+            data_in: Some(&icmp4_in),
+            context_in: Some(wan_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 0);
+    let wc4 = lookup_rt4_cache_value(&skel.maps.rt4_cache_map, WAN_CACHE, v4_local, v4_remote)
+        .expect("cold-cache ICMPv4 static-NAT must populate 2-tuple WAN_CACHE");
+    assert_eq!(wc4.ifindex, WAN_IFINDEX);
+    assert_eq!(wc4.link_chain_id, 3);
+
+    let icmp6_in = build_icmp6(remote_addr(), local_addr());
+    let r = skel
+        .progs
+        .test_route_v6_set_cache_in_wan
+        .test_run(ProgramInput {
+            data_in: Some(&icmp6_in),
+            context_in: Some(wan_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 0);
+    let wc6 =
+        lookup_rt6_cache_value(&skel.maps.rt6_cache_map, WAN_CACHE, local_addr(), remote_addr())
+            .expect("cold-cache ICMPv6 static-NAT must populate 2-tuple WAN_CACHE");
+    assert_eq!(wc6.ifindex, WAN_IFINDEX);
+    assert_eq!(wc6.link_chain_id, 3);
+
+    // Register wan_ip_binding so 2-tuple WAN_CACHE is active.
+    crate::maps::wan::add_wan_ip(
+        &skel.maps.wan_ip_binding,
+        WAN_IFINDEX,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+        Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+        24,
+        None,
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel.maps.wan_ip_binding,
+        WAN_IFINDEX,
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 10)),
+        Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1))),
+        64,
+        None,
+    );
+
+    // Seed Docker LAN_CACHE (chain 0, mark=docker_mark) alongside the existing 2-tuple WAN_CACHE.
+    put_rt4_cache_full(
+        &skel.maps.rt4_cache_map,
+        LAN_CACHE,
+        v4_local,
+        v4_remote,
+        TARGET_IFINDEX,
+        false,
+        docker_mark,
+        true,
+        Ipv4Addr::UNSPECIFIED,
+        [0; 6],
+    );
+    put_rt6_cache_full(
+        &skel.maps.rt6_cache_map,
+        LAN_CACHE,
+        local_addr(),
+        remote_addr(),
+        TARGET_IFINDEX,
+        false,
+        docker_mark,
+        true,
+        Ipv6Addr::UNSPECIFIED,
+        [0; 6],
+    );
+
+    // Step 2: Portless ICMPv4/ICMPv6 replies hit 2-tuple WAN_CACHE (chain 3, mark 0).
+    let mut lan_ctx = TestSkb { ifindex: 1, ..Default::default() };
+    let icmp4_out = build_icmp4(v4_local, v4_remote);
+    let mut out_ctx = TestSkb::default();
+    let r = skel
+        .progs
+        .test_route_v4_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&icmp4_out),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(out_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 7);
+    assert_eq!(out_ctx.cb[1] >> 16, 3, "ICMPv4 reply must return via 2-tuple WAN_CACHE chain 3");
+    assert_eq!({ out_ctx.mark }, 0);
+
+    let icmp6_out = build_icmp6(local_addr(), remote_addr());
+    let mut out_ctx6 = TestSkb::default();
+    let r = skel
+        .progs
+        .test_route_v6_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&icmp6_out),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(out_ctx6.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 7);
+    assert_eq!(out_ctx6.cb[1] >> 16, 3, "ICMPv6 reply must return via 2-tuple WAN_CACHE chain 3");
+    assert_eq!({ out_ctx6.mark }, 0);
+
+    // Step 3: Ported TCP outbound flows MUST skip 2-tuple WAN_CACHE and hit Docker LAN_CACHE!
+    let tcp4_out = simple_ipv4_tcp(v4_local, v4_remote);
+    let mut tcp4_ctx_out = TestSkb::default();
+    let r = skel
+        .progs
+        .test_route_v4_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&tcp4_out),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(tcp4_ctx_out.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 7);
+    assert_eq!(
+        tcp4_ctx_out.cb[1] >> 16,
+        0,
+        "TCP IPv4 flow must NOT be hijacked by portless 2-tuple WAN_CACHE (chain 3)"
+    );
+    assert_eq!({ tcp4_ctx_out.mark }, docker_mark, "TCP IPv4 must preserve Docker flow_mark");
+
+    let tcp6_out = simple_ipv6_tcp_syn(local_addr(), remote_addr());
+    let mut tcp6_ctx_out = TestSkb::default();
+    let r = skel
+        .progs
+        .test_route_v6_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(&tcp6_out),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            context_out: Some(tcp6_ctx_out.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 7);
+    assert_eq!(
+        tcp6_ctx_out.cb[1] >> 16,
+        0,
+        "TCP IPv6 flow must NOT be hijacked by portless 2-tuple WAN_CACHE (chain 3)"
+    );
+    assert_eq!({ tcp6_ctx_out.mark }, docker_mark, "TCP IPv6 must preserve Docker flow_mark");
+
+    // Step 4: Raw-L3 ingress (current_l3_offset == 0) hitting WAN_PIN_CACHE with has_mac==1
+    // MUST prepend 14B Ethernet header cleanly without corrupting L3 bytes.
+    let raw_pin_root = isolated_pin_root("route-rawl3-wanpin-prepend-eth");
+    let mut raw_builder = TestRouteSkelBuilder::default();
+    raw_builder.object_builder_mut().pin_root_path(&raw_pin_root).unwrap();
+    let mut raw_obj = MaybeUninit::uninit();
+    let mut raw_open = raw_builder.open(&mut raw_obj).unwrap();
+    raw_open.maps.rodata_data.as_deref_mut().unwrap().current_l3_offset = 0;
+    let raw_skel = raw_open.load().unwrap();
+
+    create_route4_wan_pin_inner_map(&raw_skel.maps.rt4_conn_map);
+    create_route6_wan_pin_inner_map(&raw_skel.maps.rt6_conn_map);
+    let gw4 = Ipv4Addr::new(100, 64, 0, 1);
+    let gw6 = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1);
+    crate::maps::wan::add_wan_ip(
+        &raw_skel.maps.wan_ip_binding,
+        WAN_IFINDEX,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+        Some(IpAddr::V4(gw4)),
+        24,
+        None,
+    );
+    crate::maps::wan::add_wan_ip(
+        &raw_skel.maps.wan_ip_binding,
+        WAN_IFINDEX,
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 10)),
+        Some(IpAddr::V6(gw6)),
+        64,
+        None,
+    );
+    let gw_mac = landscape_common::net::MacAddr::new(0x02, 0x55, 0x66, 0x77, 0x88, 0x99);
+    let dev_mac = landscape_common::net::MacAddr::new(0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee);
+    crate::tests::helper::map::insert_ip_mac_v4(
+        &raw_skel.maps.ip_mac_v4,
+        gw4,
+        gw_mac,
+        dev_mac,
+        WAN_IFINDEX,
+    );
+    crate::tests::helper::map::insert_ip_mac_v6(
+        &raw_skel.maps.ip_mac_v6,
+        gw6,
+        gw_mac,
+        dev_mac,
+        WAN_IFINDEX,
+    );
+
+    // Seed WAN_PIN_CACHE with has_mac=1 (bit 16) and chain_id=3.
+    let raw_v4 = &tcp4_out[14..];
+    let sport4 = u16::from_be_bytes([raw_v4[20], raw_v4[21]]);
+    let dport4 = u16::from_be_bytes([raw_v4[22], raw_v4[23]]);
+    let pk4 = Route4ConnKey {
+        saddr: v4_local.to_bits().to_be(),
+        daddr: v4_remote.to_bits().to_be(),
+        sport: sport4.to_be(),
+        dport: dport4.to_be(),
+        l4_proto: 6,
+        _pad: [0; 3],
+    };
+    let pv = RouteConnValue {
+        mark_value: 3u32 | (1u32 << 16),
+        ifindex: WAN_IFINDEX,
+    };
+    lookup_inner_map(&raw_skel.maps.rt4_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pk4), as_bytes(&pv), MapFlags::ANY)
+        .unwrap();
+
+    let mut raw_out4 = vec![0u8; raw_v4.len() + 32];
+    let r = raw_skel
+        .progs
+        .test_route_v4_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(raw_v4),
+            data_out: Some(&mut raw_out4),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r.return_value as i32, 7);
+    let written4 = r.data.expect("raw v4 output");
+    assert_eq!(written4.len(), raw_v4.len() + 14, "raw-L3 WAN_PIN hit must prepend 14B eth hdr");
+    assert_eq!(&written4[0..6], &gw_mac.octets());
+    assert_eq!(&written4[14..], raw_v4, "IPv4 header and payload must be preserved intact");
+
+    let raw_v6 = &tcp6_out[14..];
+    let sport6 = u16::from_be_bytes([raw_v6[40], raw_v6[41]]);
+    let dport6 = u16::from_be_bytes([raw_v6[42], raw_v6[43]]);
+    let pk6 = Route6ConnKey {
+        saddr: local_addr().octets(),
+        daddr: remote_addr().octets(),
+        sport: sport6.to_be(),
+        dport: dport6.to_be(),
+        l4_proto: 6,
+        _pad: [0; 3],
+    };
+    lookup_inner_map(&raw_skel.maps.rt6_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pk6), as_bytes(&pv), MapFlags::ANY)
+        .unwrap();
+
+    let mut raw_out6 = vec![0u8; raw_v6.len() + 32];
+    let r6 = raw_skel
+        .progs
+        .test_route_v6_search_cache_in_lan
+        .test_run(ProgramInput {
+            data_in: Some(raw_v6),
+            data_out: Some(&mut raw_out6),
+            context_in: Some(lan_ctx.as_mut_bytes()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r6.return_value as i32, 7);
+    let written6 = r6.data.expect("raw v6 output");
+    assert_eq!(
+        written6.len(),
+        raw_v6.len() + 14,
+        "raw-L3 IPv6 WAN_PIN hit must prepend 14B eth hdr"
+    );
+    assert_eq!(&written6[0..6], &gw_mac.octets());
+    assert_eq!(&written6[14..], raw_v6, "IPv6 header and payload must be preserved intact");
 }
 
 #[test]

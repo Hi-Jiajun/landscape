@@ -384,10 +384,14 @@ static __always_inline int xdp_route4_cache_pick_wan(struct xdp_md *ctx,
         struct route4_cache_key cache_key = {.local_addr = context->saddr,
                                              .remote_addr = context->daddr};
 
-        u32 wan_key = WAN_CACHE;
-        void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &wan_key);
-        if (wan_cache) {
-            if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
+        u32 pin_slot = WAN_PIN_CACHE;
+        void *wan_pin = bpf_map_lookup_elem(&rt4_conn_map, &pin_slot);
+        if (!wan_pin || !context->has_ports) {
+            u32 wan_key = WAN_CACHE;
+            void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &wan_key);
+            if (wan_cache) {
+                if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
+            }
         }
 
         if (!already_cached) {
@@ -559,10 +563,14 @@ static __always_inline int xdp_route6_cache_pick_wan(struct xdp_md *ctx,
         __builtin_memcpy(cache_key.local_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
         __builtin_memcpy(cache_key.remote_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
 
-        u32 wan_key = WAN_CACHE;
-        void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &wan_key);
-        if (wan_cache) {
-            if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
+        u32 pin_slot = WAN_PIN_CACHE;
+        void *wan_pin = bpf_map_lookup_elem(&rt6_conn_map, &pin_slot);
+        if (!wan_pin || !context->has_ports) {
+            u32 wan_key = WAN_CACHE;
+            void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &wan_key);
+            if (wan_cache) {
+                if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
+            }
         }
 
         if (!already_cached) {
@@ -821,14 +829,16 @@ xdp_route4_search_cache_in_lan(struct xdp_md *ctx, struct route4_context *contex
     }
 
     u32 key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
-    if (wan_cache) {
-        struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            int wan_ret = xdp_route4_redirect_wan_target(
-                ctx, &search_key, target->ifindex, target->has_mac, target->is_docker,
-                target->xdp_redirect_able, target->link_chain_id, target->mark_value);
-            if (wan_ret) return wan_ret;
+    if (!wan_pin || !context->has_ports) {
+        void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
+        if (wan_cache) {
+            struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
+            if (target) {
+                int wan_ret = xdp_route4_redirect_wan_target(
+                    ctx, &search_key, target->ifindex, target->has_mac, target->is_docker,
+                    target->xdp_redirect_able, target->link_chain_id, target->mark_value);
+                if (wan_ret) return wan_ret;
+            }
         }
     }
 
@@ -999,14 +1009,16 @@ xdp_route6_search_cache_in_lan(struct xdp_md *ctx, struct route6_context *contex
     }
 
     u32 key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (wan_cache) {
-        struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            int wan_ret = xdp_route6_redirect_wan_target(
-                ctx, &search_key, target->ifindex, target->has_mac, target->is_docker,
-                target->xdp_redirect_able, target->link_chain_id, target->mark_value);
-            if (wan_ret) return wan_ret;
+    if (!wan_pin || !context->has_ports) {
+        void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
+        if (wan_cache) {
+            struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
+            if (target) {
+                int wan_ret = xdp_route6_redirect_wan_target(
+                    ctx, &search_key, target->ifindex, target->has_mac, target->is_docker,
+                    target->xdp_redirect_able, target->link_chain_id, target->mark_value);
+                if (wan_ret) return wan_ret;
+            }
         }
     }
 

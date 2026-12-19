@@ -1255,4 +1255,163 @@ fn xdp_lan_route_oversized_packet_falls_back_to_xdp_pass_without_meta_or_mac_rew
     assert_fallback("v6 WAN_CACHE 1500B", &p6_1500, rv, &data);
     let (rv, data) = run_xdp(&skel_b, &p6_1492);
     assert_tc_handoff("v6 WAN_CACHE 1492B", &p6_1492, rv, &data, gw_dev.octets());
+
+    // --- Part C: 5-tuple WAN_PIN_CACHE hit (IPv4 + IPv6) + cold-cache ICMP-then-TCP anti-hijack ---
+    use crate::maps::{Route4ConnKey, Route6ConnKey, RouteConnValue, route::cache::WAN_PIN_CACHE};
+    use crate::tests::helper::map::{
+        create_route4_wan_pin_inner_map, create_route6_wan_pin_inner_map,
+    };
+    const XDP_HANDOFF_DOCKER_MAGIC: u32 = 0x4C444844;
+
+    let pin_c = crate::tests::isolated_pin_root("xdp-lan-pmtu-wanpin-antihijack");
+    let mut b_c = XdpLanRouteSkelBuilder::default();
+    b_c.object_builder_mut().pin_root_path(&pin_c).unwrap();
+    let mut obj_c = MaybeUninit::uninit();
+    let skel_c = b_c.open(&mut obj_c).unwrap().load().unwrap();
+
+    create_route4_cache_inner_map(&skel_c.maps.rt4_cache_map, WAN_CACHE);
+    create_route4_cache_inner_map(&skel_c.maps.rt4_cache_map, LAN_CACHE);
+    create_route4_wan_pin_inner_map(&skel_c.maps.rt4_conn_map);
+    create_route6_cache_inner_map(&skel_c.maps.rt6_cache_map, WAN_CACHE);
+    create_route6_cache_inner_map(&skel_c.maps.rt6_cache_map, LAN_CACHE);
+    create_route6_wan_pin_inner_map(&skel_c.maps.rt6_conn_map);
+
+    crate::maps::wan::add_wan_ip(
+        &skel_c.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        Some(IpAddr::V4(v4_gw)),
+        24,
+        None,
+    );
+    crate::maps::wan::add_wan_ip(
+        &skel_c.maps.wan_ip_binding,
+        wan_ifindex,
+        IpAddr::V6("2001:db8:ffff::10".parse().unwrap()),
+        Some(IpAddr::V6(v6_gw)),
+        64,
+        None,
+    );
+    insert_ip_mac_v4(&skel_c.maps.ip_mac_v4, v4_gw, gw_mac, gw_dev, wan_ifindex);
+    insert_ip_mac_v6(&skel_c.maps.ip_mac_v6, v6_gw, gw_mac, gw_dev, wan_ifindex);
+
+    // Seed 5-tuple WAN_PIN_CACHE for UDP (50000 -> 443) with has_mac=1, xdp_able=0, chain=3.
+    let pin4_k = Route4ConnKey {
+        saddr: v4_src.to_bits().to_be(),
+        daddr: v4_dst.to_bits().to_be(),
+        sport: 50000u16.to_be(),
+        dport: 443u16.to_be(),
+        l4_proto: 17,
+        _pad: [0; 3],
+    };
+    let pin6_k = Route6ConnKey {
+        saddr: v6_src.octets(),
+        daddr: v6_dst.octets(),
+        sport: 50000u16.to_be(),
+        dport: 443u16.to_be(),
+        l4_proto: 17,
+        _pad: [0; 3],
+    };
+    let pin_val = RouteConnValue {
+        mark_value: 3u32 | (1u32 << 16),
+        ifindex: wan_ifindex,
+    };
+    lookup_inner_map(&skel_c.maps.rt4_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pin4_k), as_bytes(&pin_val), MapFlags::ANY)
+        .unwrap();
+    lookup_inner_map(&skel_c.maps.rt6_conn_map, WAN_PIN_CACHE)
+        .update(as_bytes(&pin6_k), as_bytes(&pin_val), MapFlags::ANY)
+        .unwrap();
+
+    // 5-tuple WAN_PIN_CACHE hit: 1500B falls back untouched; 1492B hands off to TC!
+    let (rv, data) = run_xdp(&skel_c, &p4_1500);
+    assert_fallback("v4 WAN_PIN_CACHE 1500B", &p4_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_c, &p4_1492);
+    assert_tc_handoff("v4 WAN_PIN_CACHE 1492B", &p4_1492, rv, &data, gw_dev.octets());
+
+    let (rv, data) = run_xdp(&skel_c, &p6_1500);
+    assert_fallback("v6 WAN_PIN_CACHE 1500B", &p6_1500, rv, &data);
+    let (rv, data) = run_xdp(&skel_c, &p6_1492);
+    assert_tc_handoff("v6 WAN_PIN_CACHE 1492B", &p6_1492, rv, &data, gw_dev.octets());
+
+    // Anti-hijack: seed 2-tuple WAN_CACHE (as if an inbound ICMP arrived while LAN_CACHE was cold)
+    // AND Docker LAN_CACHE (is_docker=true, mark=0x0301). A different-port UDP packet (54321 -> 8443)
+    // MUST skip 2-tuple WAN_CACHE (since WAN_PIN_CACHE is active and packet has ports) and hit
+    // Docker LAN_CACHE with XDP_HANDOFF_DOCKER_MAGIC!
+    put_rt4_cache_full(
+        &skel_c.maps.rt4_cache_map,
+        WAN_CACHE,
+        v4_src,
+        v4_dst,
+        wan_ifindex,
+        true,
+        0,
+        false,
+        v4_gw,
+        [0; 6],
+    );
+    put_rt6_cache_full(
+        &skel_c.maps.rt6_cache_map,
+        WAN_CACHE,
+        v6_src,
+        v6_dst,
+        wan_ifindex,
+        true,
+        0,
+        false,
+        v6_gw,
+        [0; 6],
+    );
+    put_rt4_cache_full(
+        &skel_c.maps.rt4_cache_map,
+        LAN_CACHE,
+        v4_src,
+        v4_dst,
+        wan_ifindex + 1,
+        false,
+        0x0301,
+        true,
+        Ipv4Addr::UNSPECIFIED,
+        [0; 6],
+    );
+    put_rt6_cache_full(
+        &skel_c.maps.rt6_cache_map,
+        LAN_CACHE,
+        v6_src,
+        v6_dst,
+        wan_ifindex + 1,
+        false,
+        0x0301,
+        true,
+        Ipv6Addr::UNSPECIFIED,
+        [0; 6],
+    );
+
+    let mut other_v4 = Vec::new();
+    PacketBuilder::ethernet2(client_mac, orig_dst_mac)
+        .ipv4(v4_src.octets(), v4_dst.octets(), 64)
+        .udp(54321, 8443)
+        .write(&mut other_v4, &[0x11; 32])
+        .unwrap();
+    let (rv, data) = run_xdp(&skel_c, &other_v4);
+    assert_eq!(rv, XDP_PASS);
+    assert_eq!(
+        u32::from_ne_bytes(data[0..4].try_into().unwrap()),
+        XDP_HANDOFF_DOCKER_MAGIC,
+        "ported IPv4 flow in xdp_lan_route must hit Docker LAN_CACHE, never portless 2-tuple WAN_CACHE"
+    );
+
+    let mut other_v6 = Vec::new();
+    PacketBuilder::ethernet2(client_mac, orig_dst_mac)
+        .ipv6(v6_src.octets(), v6_dst.octets(), 64)
+        .udp(54321, 8443)
+        .write(&mut other_v6, &[0x22; 32])
+        .unwrap();
+    let (rv, data) = run_xdp(&skel_c, &other_v6);
+    assert_eq!(rv, XDP_PASS);
+    assert_eq!(
+        u32::from_ne_bytes(data[0..4].try_into().unwrap()),
+        XDP_HANDOFF_DOCKER_MAGIC,
+        "ported IPv6 flow in xdp_lan_route must hit Docker LAN_CACHE, never portless 2-tuple WAN_CACHE"
+    );
 }

@@ -67,7 +67,27 @@ int test_route_v6_search_cache_in_lan(struct __sk_buff *skb) {
         return ret;
     }
 
-    return route6_search_cache_in_lan(skb, current_l3_offset, &context, &flow_mark);
+    ret = route6_search_cache_in_lan(skb, current_l3_offset, &context, &flow_mark);
+    if (ret != TC_ACT_OK) {
+        skb_set_mark(skb, flow_mark);
+    }
+    return ret;
+}
+
+SEC("tc")
+int test_route_v4_search_cache_in_lan(struct __sk_buff *skb) {
+    struct route4_context context = {0};
+    u32 flow_mark = skb->mark;
+    int ret = read_route4_context(skb, &context);
+    if (ret != TC_ACT_OK) {
+        return ret;
+    }
+
+    ret = route4_search_cache_in_lan(skb, current_l3_offset, &context, &flow_mark);
+    if (ret != TC_ACT_OK) {
+        skb_set_mark(skb, flow_mark);
+    }
+    return ret;
 }
 
 SEC("tc")
